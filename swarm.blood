@@ -237,8 +237,7 @@ pub struct SwarmContext {
     network: SimNetwork
     disks: Vec<SimDisk>
     nodes: Vec<NodeLifecycle>
-    partition_active: bool
-    partition_heal_tick: u64
+    partition_until_tick: Vec<u64>
     partitions_injected: u64
     messages_dropped_crashed: u64
     invariant_checks_passed: u64
@@ -279,7 +278,7 @@ pub fn SwarmContext.new(seed: u64, node_count: u64, profile: FaultProfile) -> Sw
         FaultPhase.Chaos
     }
 
-    SwarmContext {
+    let ctx: SwarmContext = SwarmContext {
         seed,
         node_count,
         profile: profile.clone(),
@@ -295,14 +294,17 @@ pub fn SwarmContext.new(seed: u64, node_count: u64, profile: FaultProfile) -> Sw
         network,
         disks,
         nodes,
-        partition_active: false,
-        partition_heal_tick: 0,
+        partition_until_tick: Vec.filled(node_count * node_count, 0),
         partitions_injected: 0,
         messages_dropped_crashed: 0,
         invariant_checks_passed: 0,
         trace_hash: seed,
         first_violation: .None,
     }
+    if profile.chaos_ticks == 0 {
+        apply_heal_configs(mut ctx)?
+    }
+    ctx
 }
 
 pub fn SwarmContext.seed(s: SwarmContext) -> u64 { s.seed }
@@ -310,7 +312,7 @@ pub fn SwarmContext.node_count(s: SwarmContext) -> u64 { s.node_count }
 pub fn SwarmContext.tick(s: SwarmContext) -> u64 { s.tick }
 pub fn SwarmContext.now_ns(s: SwarmContext) -> u64 { s.clock.now_ns() }
 pub fn SwarmContext.phase(s: SwarmContext) -> FaultPhase { s.phase }
-pub fn SwarmContext.total_ticks(s: SwarmContext) -> u64 { s.profile.chaos_ticks + s.profile.heal_ticks }
+pub fn SwarmContext.total_ticks(s: SwarmContext) -> u64 { sat_add_u64(s.profile.chaos_ticks, s.profile.heal_ticks) }
 pub fn SwarmContext.is_done(s: SwarmContext) -> bool { s.tick >= s.total_ticks() }
 pub fn SwarmContext.trace_hash(s: SwarmContext) -> u64 { s.trace_hash }
 pub fn SwarmContext.has_violation(s: SwarmContext) -> bool { s.first_violation.is_some() }
@@ -497,6 +499,67 @@ pub fn SwarmContext.assert_invariant(
     }
 }
 
+priv fn apply_heal_configs(mut s: SwarmContext) fails { Error } {
+    let heal_cfg: NetworkConfig = NetworkConfig {
+        min_latency_ns: s.profile.network.min_latency_ns,
+        max_latency_ns: s.profile.network.min_latency_ns,
+        drop_bps: 0,
+        dup_bps: 0,
+        reorder_bps: 0,
+        max_in_flight: s.profile.network.max_in_flight,
+    }
+    s.network.set_config(heal_cfg)?
+    let heal_disk_cfg: DiskConfig = DiskConfig {
+        bitflip_bps: 0,
+        torn_write_bps: 0,
+        drop_unfsynced_on_crash: s.profile.disk.drop_unfsynced_on_crash,
+        max_sectors: s.profile.disk.max_sectors,
+    }
+    for i in 0..s.node_count {
+        s.disks[i].set_config(heal_disk_cfg)?
+    }
+}
+
+priv fn partition_link_until(
+    mut s: SwarmContext,
+    from: u64,
+    to: u64,
+    until_tick: u64,
+) fails { Error } {
+    s.network.partition_link(from, to)?
+    let idx: u64 = from * s.node_count + to
+    s.partition_until_tick[idx] = std.num.max(s.partition_until_tick[idx], until_tick)
+}
+
+priv fn heal_expired_partitions(mut s: SwarmContext, current_tick: u64) -> bool fails { Error } {
+    let healed_any: bool = false
+    for from in 0..s.node_count {
+        let row_base: u64 = from * s.node_count
+        for to in 0..s.node_count {
+            let idx: u64 = row_base + to
+            let until_tick: u64 = s.partition_until_tick[idx]
+            if until_tick > 0 && current_tick >= until_tick {
+                s.network.heal_link(from, to)?
+                s.partition_until_tick[idx] = 0
+                healed_any = true
+            }
+        }
+    }
+    healed_any
+}
+
+priv fn heal_all_partitions(mut s: SwarmContext) -> bool {
+    s.network.heal_all()
+    let had_active: bool = false
+    for i in 0..s.partition_until_tick.len() {
+        if s.partition_until_tick[i] > 0 {
+            s.partition_until_tick[i] = 0
+            had_active = true
+        }
+    }
+    had_active
+}
+
 priv fn running_node_ids(nodes: [NodeLifecycle]) -> Vec<u64> {
     let running: Vec<u64> = []
     for i in 0..nodes.len() {
@@ -510,10 +573,12 @@ priv fn running_node_ids(nodes: [NodeLifecycle]) -> Vec<u64> {
 /// Advances the simulation by one deterministic tick:
 /// 1. Advances `SimClock` by `profile.tick_ns`.
 /// 2. Transitions from `Chaos` to `Heal` at `tick == profile.chaos_ticks` (healing all
-///    partitions, recovering all nodes, and switching network delivery to reliable).
-/// 3. During `Chaos`, runs scheduled recoveries, partition healing/injection, node crashes,
-///    disk bitflips, and bounded clock drift.
-/// 4. Polls due timers and delivers due packets (dropping packets addressed to `Crashed` nodes).
+///    partitions, recovering all nodes, and switching network/disk configs to reliable).
+/// 3. Runs scheduled node recovery transitions (`Crashed -> Recovering -> Running`) in
+///    both `Chaos` and `Heal` phases.
+/// 4. During `Chaos`, heals expired directed partitions and injects partitions, node
+///    crashes, disk bitflips, and bounded clock drift.
+/// 5. Polls due timers and delivers due packets (dropping packets addressed to `Crashed` nodes).
 pub fn SwarmContext.step_tick(mut s: SwarmContext) -> TickEvents fails { Error } {
     let current_tick: u64 = s.tick
     let now_ns: u64 = s.clock.tick()
@@ -528,28 +593,11 @@ pub fn SwarmContext.step_tick(mut s: SwarmContext) -> TickEvents fails { Error }
     if s.phase == FaultPhase.Chaos && current_tick >= s.profile.chaos_ticks {
         s.phase = FaultPhase.Heal
         entered_heal_phase = true
-        s.network.heal_all()
-        if s.partition_active {
-            s.partition_active = false
+        if heal_all_partitions(mut s) {
             healed_partitions = true
         }
-        let heal_cfg: NetworkConfig = NetworkConfig {
-            min_latency_ns: s.profile.network.min_latency_ns,
-            max_latency_ns: s.profile.network.min_latency_ns,
-            drop_bps: 0,
-            dup_bps: 0,
-            reorder_bps: 0,
-            max_in_flight: s.profile.network.max_in_flight,
-        }
-        s.network.set_config(heal_cfg)?
-        let heal_disk_cfg: DiskConfig = DiskConfig {
-            bitflip_bps: 0,
-            torn_write_bps: 0,
-            drop_unfsynced_on_crash: s.profile.disk.drop_unfsynced_on_crash,
-            max_sectors: s.profile.disk.max_sectors,
-        }
+        apply_heal_configs(mut s)?
         for i in 0..s.node_count {
-            s.disks[i].set_config(heal_disk_cfg)?
             if s.nodes[i].status != NodeStatus.Running {
                 s.nodes[i].status = NodeStatus.Running
                 s.nodes[i].recover_at_tick = 0
@@ -560,25 +608,23 @@ pub fn SwarmContext.step_tick(mut s: SwarmContext) -> TickEvents fails { Error }
         s.trace_hash = mix_trace_hash(s.trace_hash, 90_000 + current_tick)
     }
 
-    if s.phase == FaultPhase.Chaos {
-        // 1. Advance Recovering -> Running and Crashed -> Recovering when due.
-        for i in 0..s.node_count {
-            if s.nodes[i].status == NodeStatus.Recovering {
-                s.nodes[i].status = NodeStatus.Running
-                s.nodes[i].recover_at_tick = 0
-                s.nodes[i].recovery_count += 1
-                recovered_nodes.push(i)
-                s.trace_hash = mix_trace_hash(s.trace_hash, 25_000 + current_tick * 11 + i)
-            } else if s.nodes[i].status == NodeStatus.Crashed && current_tick >= s.nodes[i].recover_at_tick {
-                s.nodes[i].status = NodeStatus.Recovering
-                s.trace_hash = mix_trace_hash(s.trace_hash, 24_000 + current_tick * 13 + i)
-            }
+    // 1. Advance Recovering -> Running and Crashed -> Recovering when due (both Chaos and Heal).
+    for i in 0..s.node_count {
+        if s.nodes[i].status == NodeStatus.Recovering {
+            s.nodes[i].status = NodeStatus.Running
+            s.nodes[i].recover_at_tick = 0
+            s.nodes[i].recovery_count += 1
+            recovered_nodes.push(i)
+            s.trace_hash = mix_trace_hash(s.trace_hash, 25_000 + current_tick * 11 + i)
+        } else if s.nodes[i].status == NodeStatus.Crashed && current_tick >= s.nodes[i].recover_at_tick {
+            s.nodes[i].status = NodeStatus.Recovering
+            s.trace_hash = mix_trace_hash(s.trace_hash, 24_000 + current_tick * 13 + i)
         }
+    }
 
-        // 2. Heal expired partitions.
-        if s.partition_active && current_tick >= s.partition_heal_tick {
-            s.network.heal_all()
-            s.partition_active = false
+    if s.phase == FaultPhase.Chaos {
+        // 2. Heal expired directed partitions.
+        if heal_expired_partitions(mut s, current_tick)? {
             healed_partitions = true
             s.trace_hash = mix_trace_hash(s.trace_hash, 15_000 + current_tick)
         }
@@ -586,17 +632,16 @@ pub fn SwarmContext.step_tick(mut s: SwarmContext) -> TickEvents fails { Error }
         // 3. Inject deterministic asymmetric or symmetric node partition.
         if s.node_count > 1 && s.fault_rng.chance_bps(s.profile.partition_bps) {
             let victim: u64 = s.fault_rng.next_below(s.node_count)
+            let dur: u64 = std.num.max(s.profile.partition_duration_ticks, 1)
+            let until_tick: u64 = sat_add_u64(current_tick, dur)
             for peer in 0..s.node_count {
                 if peer != victim {
-                    s.network.partition_link(victim, peer)?
+                    partition_link_until(mut s, victim, peer, until_tick)?
                     if s.fault_rng.next_below(2) == 0 {
-                        s.network.partition_link(peer, victim)?
+                        partition_link_until(mut s, peer, victim, until_tick)?
                     }
                 }
             }
-            s.partition_active = true
-            let dur: u64 = std.num.max(s.profile.partition_duration_ticks, 1)
-            s.partition_heal_tick = sat_add_u64(current_tick, dur)
             s.partitions_injected += 1
             partitioned_nodes.push(victim)
             s.trace_hash = mix_trace_hash(s.trace_hash, 10_000 + current_tick * 17 + victim)

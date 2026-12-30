@@ -77,7 +77,9 @@ pub fn SimClock.drift_node(mut c: SimClock, node: u64, delta_ns: i64) -> i64 fai
     if node >= c.skews_ns.len() {
         fail Error.InvalidNodeId
     }
-    let next_skew: i64 = c.skews_ns[node] + delta_ns
+    let max_step: i64 = c.max_skew_ns * 2
+    let bounded_delta: i64 = std.num.min(std.num.max(delta_ns, -max_step), max_step)
+    let next_skew: i64 = c.skews_ns[node] + bounded_delta
     let clamped: i64 = std.num.min(std.num.max(next_skew, -c.max_skew_ns), c.max_skew_ns)
     c.skews_ns[node] = clamped
     clamped

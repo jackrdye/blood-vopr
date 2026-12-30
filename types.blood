@@ -73,12 +73,16 @@ pub fn sat_add_u64(a: u64, b: u64) -> u64 {
     }
 }
 
-/// Adds a bounded signed nanosecond offset to an unsigned base timestamp, clamping at `0` and `U64_MAX`.
+/// Adds a signed nanosecond offset to an unsigned base timestamp, clamping at `0` and `U64_MAX`.
 pub fn add_signed_ns(base: u64, offset_ns: i64) -> u64 {
     if offset_ns >= 0 {
         sat_add_u64(base, offset_ns.to_u64())
     } else {
-        let mag: u64 = (-offset_ns).to_u64()
+        let mag: u64 = if offset_ns == std.i64.MIN {
+            9_223_372_036_854_775_808u64
+        } else {
+            (-offset_ns).to_u64()
+        }
         if mag >= base {
             0
         } else {

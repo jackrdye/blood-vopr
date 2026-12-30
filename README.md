@@ -11,11 +11,11 @@ It lets any Blood distributed system, consensus engine, storage engine, or netwo
 | Axis | Verified Status (`Blood 0.0.26 #26b18274`, Apple Silicon `macos-arm64`) |
 | :--- | :--- |
 | **Capability Isolation** | `caps: []` · zero production `needs {}` host services · zero floats (`f32`/`f64`) |
-| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint (`{"lexicon": true}`) · 13/13 VM & `-O3` · `--guard=underflow` · `--asan` |
+| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint (`{"lexicon": true}`) · 17/17 VM & `-O3` · `--guard=underflow` · `--asan` |
 | **Seeded DST Sweeps** | `blood test --seeds 0:100 --release --engine native` — **100/100** 3-node WAL DST runs across `chaotic`, `partition_storm`, and `disk_gremlins` profiles (plus deterministic bug-catching replay tests) |
-| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (**14,101 cases**, 86 corpus, 587 edges observed) |
-| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **95.90%** (187/195 killed, **0 unviable**, 0 timeouts) |
-| **Native `-O3` Speed** | `bench_network_1000_packets`: **53.1 µs** (~53 ns/packet, ~18.8M pkts/s) · `bench_swarm_500_ticks`: **42.1 µs** (~84 ns/tick, 1.8 MiB RSS) |
+| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (**12,221 cases**, 97 corpus, 582 edges observed) |
+| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **96.02%** (193/201 killed, **0 unviable**, 0 timeouts) |
+| **Native `-O3` Speed** | `bench_network_1000_packets`: **54.6 µs** (~55 ns/packet, ~18.3M pkts/s) · `bench_swarm_500_ticks`: **46.2 µs** (~92 ns/tick, 1.8 MiB RSS) |
 
 ## Why Blood `caps: []` for Deterministic Simulation?
 
@@ -91,8 +91,8 @@ blood bench --samples 10 --min-ms 150
 
 | Benchmark | Sampled Median (`-O3`, 10 samples) | p95 | Peak RSS | Notes |
 | :--- | ---: | ---: | ---: | :--- |
-| `blood_vopr.bench_network_1000_packets` | **53,138 ns/iter** | 53,758 ns/iter | 1.8 MiB | 1,000 packets through 5-node `SimNetwork` with latency, drops, dups, reordering & sorted delivery (~53 ns/pkt) |
-| `blood_vopr.bench_swarm_500_ticks` | **42,089 ns/iter** | 42,889 ns/iter | 1.8 MiB | 400 chaos ticks + 100 heal ticks across 3 nodes with partitions, crashes, disk fsyncs & invariant checks (~84 ns/tick) |
+| `blood_vopr.bench_network_1000_packets` | **54,598 ns/iter** | 55,736 ns/iter | 1.8 MiB | 1,000 packets through 5-node `SimNetwork` with latency, drops, dups, reordering & sorted delivery (~55 ns/pkt) |
+| `blood_vopr.bench_swarm_500_ticks` | **46,227 ns/iter** | 46,491 ns/iter | 1.8 MiB | 400 chaos ticks + 100 heal ticks across 3 nodes with partitions, crashes, disk fsyncs & invariant checks (~92 ns/tick) |
 
 ## Contributing & Security
 

@@ -1230,7 +1230,256 @@ test "blood_vopr reliably catches missing checksum bug under disk_gremlins with 
 }
 
 // =============================================================================
-// 8. Timed VM Fuzz Test (`blood test --fuzz 5s`)
+// 8. Hardening Regression Tests (Heal Init/Recovery, Per-Link Expiry, Math)
+// =============================================================================
+
+test "regression: chaos_ticks == 0 starts in Heal with reliable network and disk configs" {
+    let profile: FaultProfile = FaultProfile.calm()
+    profile.chaos_ticks = 0
+    profile.heal_ticks = 6
+    profile.network = NetworkConfig.new(1_000_000, 5_000_000, 10_000, 10_000, 10_000, 4_096)?
+    profile.disk = DiskConfig.new(10_000, 10_000, true, 16)?
+    profile.partition_bps = 10_000
+    profile.crash_bps = 10_000
+    profile.bitflip_bps = 10_000
+
+    let s: SwarmContext = SwarmContext.new(42, 2, profile)?
+    assert s.phase() == FaultPhase.Heal
+
+    for i in 0..200 {
+        let out: SendOutcome = s.send(0, 1, [(i & 0xFFu64).to_u8()])?
+        assert out == SendOutcome.Queued
+        let framed: Vec<u8> = frame_with_checksum([(i & 0xFFu64).to_u8(), 0xA5u8])
+        let sec: u64 = i % 16
+        s.write_sector(0, sec, framed)?
+        assert s.fsync_node(0)? == 1
+        if s.read_sector(0, sec)? is .Some(read_back) {
+            assert verify_framed(read_back)
+        } else {
+            assert false
+        }
+    }
+
+    // Verify torn_write_bps was also cleared to 0 by apply_heal_configs.
+    s.write_sector(1, 0, [0x11u8, 0x22u8, 0x33u8, 0x44u8])?
+    s.crash_node(1, 1)?
+    assert s.disk_stats(1)?.torn_writes == 0
+
+    let ev: TickEvents = s.step_tick()?
+    assert ev.phase == FaultPhase.Heal
+    assert !ev.entered_heal_phase
+    assert ev.partitioned_nodes.is_empty()
+    assert ev.crashed_nodes.is_empty()
+
+    let net_stats: NetworkStats = s.network_stats()
+    assert net_stats.sent == 200
+    assert net_stats.dropped_fault == 0
+    assert net_stats.duplicated == 0
+    assert net_stats.reordered == 0
+    assert s.disk_stats(0)?.bitflips_injected == 0
+}
+
+test "regression: crash_node during Heal phase transitions Crashed -> Recovering -> Running" {
+    let profile: FaultProfile = FaultProfile.calm()
+    profile.chaos_ticks = 1
+    profile.heal_ticks = 8
+
+    let s: SwarmContext = SwarmContext.new(19, 3, profile)?
+    let t0: TickEvents = s.step_tick()?
+    assert t0.phase == FaultPhase.Chaos
+    let t1: TickEvents = s.step_tick()?
+    assert t1.entered_heal_phase && t1.phase == FaultPhase.Heal && !t1.healed_partitions
+    assert s.tick() == 2
+
+    // Crash node 1 for 2 ticks while already in Heal phase (recover_at_tick == 4).
+    s.crash_node(1, 2)?
+    assert s.node_status(1)? == NodeStatus.Crashed
+
+    let t2: TickEvents = s.step_tick()?
+    assert t2.phase == FaultPhase.Heal && t2.recovered_nodes.is_empty()
+    assert s.node_status(1)? == NodeStatus.Crashed
+
+    let t3: TickEvents = s.step_tick()?
+    assert t3.phase == FaultPhase.Heal && t3.recovered_nodes.is_empty()
+    assert s.node_status(1)? == NodeStatus.Crashed
+
+    // Tick 4 == recover_at_tick -> transitions Crashed -> Recovering.
+    let t4: TickEvents = s.step_tick()?
+    assert t4.phase == FaultPhase.Heal && t4.recovered_nodes.is_empty()
+    assert s.node_status(1)? == NodeStatus.Recovering
+
+    // Tick 5 -> transitions Recovering -> Running.
+    let t5: TickEvents = s.step_tick()?
+    assert t5.phase == FaultPhase.Heal && t5.recovered_nodes == [1]
+    assert s.node_status(1)? == NodeStatus.Running
+    assert s.report().crashes == 1 && s.report().recoveries == 1
+
+    // Tick 6 -> stays Running with no spurious recovery.
+    let t6: TickEvents = s.step_tick()?
+    assert t6.recovered_nodes.is_empty()
+    assert s.node_status(1)? == NodeStatus.Running
+}
+
+test "regression: overlapping per-link partition expiry heals cleanly with zero stuck links" {
+    let profile: FaultProfile = FaultProfile.calm()
+    profile.chaos_ticks = 12
+    profile.heal_ticks = 3
+    profile.partition_bps = 10_000
+    profile.partition_duration_ticks = 2
+    profile.network.max_in_flight = 8_192
+
+    let n: u64 = 10
+    let s: SwarmContext = SwarmContext.new(1, n, profile)?
+
+    // Independent per-directed-link reference model driven by STREAM_FAULTS for seed 1.
+    let ref_fault: Rng = Rng.new(1).fork(STREAM_FAULTS)
+    let ref_until: Vec<u64> = Vec.filled(n * n, 0)
+    let saw_6_to_0_blocked: bool = false
+    let saw_6_to_0_healed: bool = false
+    let saw_overlap_extended: bool = false
+
+    for tick in 0..12 {
+        let ref_healed: bool = false
+        for idx in 0..(n * n) {
+            if ref_until[idx] > 0 && tick >= ref_until[idx] {
+                ref_until[idx] = 0
+                ref_healed = true
+            }
+        }
+        assert ref_fault.chance_bps(10_000)
+        let victim: u64 = ref_fault.next_below(n)
+        let until_tick: u64 = tick + 2
+        for peer in 0..n {
+            if peer != victim {
+                let fwd: u64 = victim * n + peer
+                if ref_until[fwd] > 0 && ref_until[fwd] < until_tick {
+                    saw_overlap_extended = true
+                }
+                ref_until[fwd] = std.num.max(ref_until[fwd], until_tick)
+                if ref_fault.next_below(2) == 0 {
+                    let rev: u64 = peer * n + victim
+                    if ref_until[rev] > 0 && ref_until[rev] < until_tick {
+                        saw_overlap_extended = true
+                    }
+                    ref_until[rev] = std.num.max(ref_until[rev], until_tick)
+                }
+            }
+        }
+
+        let ev: TickEvents = s.step_tick()?
+        assert ev.phase == FaultPhase.Chaos
+        assert ev.healed_partitions == ref_healed
+
+        // Verify EVERY directed link matches per-link expiry state with zero stuck links!
+        for from in 0..n {
+            for to in 0..n {
+                if from != to {
+                    let expected_blocked: bool = ref_until[from * n + to] > 0
+                    let out: SendOutcome = s.send(from, to, [1u8])?
+                    assert (out == SendOutcome.DroppedPartition) == expected_blocked
+                    if from == 6 && to == 0 {
+                        if expected_blocked {
+                            saw_6_to_0_blocked = true
+                        } else if saw_6_to_0_blocked {
+                            saw_6_to_0_healed = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    assert saw_6_to_0_blocked
+    assert saw_6_to_0_healed
+    assert saw_overlap_extended
+
+    // Chaos -> Heal clears all remaining active links and their expirations.
+    let heal0: TickEvents = s.step_tick()?
+    assert heal0.entered_heal_phase && heal0.healed_partitions
+    for from in 0..n {
+        for to in 0..n {
+            if from != to {
+                assert s.send(from, to, [2u8])? == SendOutcome.Queued
+            }
+        }
+    }
+
+    // Subsequent Heal tick has no stale expirations left to heal.
+    let heal1: TickEvents = s.step_tick()?
+    assert !heal1.healed_partitions
+
+    // Also verify expired link clears its expiry slot so it does not re-heal on the next tick.
+    let single_p: FaultProfile = FaultProfile.calm()
+    single_p.chaos_ticks = 6
+    single_p.heal_ticks = 1
+    single_p.partition_bps = 5_000
+    single_p.partition_duration_ticks = 1
+    let sp: SwarmContext = SwarmContext.new(4, 2, single_p)?
+    let sp_ref: Rng = Rng.new(4).fork(STREAM_FAULTS)
+    let active_prev: bool = false
+    let saw_quiet_after_heal: bool = false
+    for _ in 0..6 {
+        let ev: TickEvents = sp.step_tick()?
+        assert ev.healed_partitions == active_prev
+        let injected: bool = sp_ref.chance_bps(5_000)
+        if injected {
+            let _ = sp_ref.next_below(2)
+            let _ = sp_ref.next_below(2)
+        }
+        if !active_prev && !injected {
+            saw_quiet_after_heal = true
+        }
+        active_prev = injected
+    }
+    assert saw_quiet_after_heal
+}
+
+test "regression: saturating i64/u64 boundary math in add_signed_ns, drift_node, and sample_latency_ns" {
+    // add_signed_ns with std.i64.MIN and std.i64.MAX never traps
+    assert add_signed_ns(5, std.i64.MIN) == 0
+    assert add_signed_ns(0, std.i64.MIN) == 0
+    assert add_signed_ns(9_223_372_036_854_775_808u64, std.i64.MIN) == 0
+    assert add_signed_ns(9_223_372_036_854_775_809u64, std.i64.MIN) == 1
+    assert add_signed_ns(std.u64.MAX, std.i64.MIN) == 9_223_372_036_854_775_807u64
+    assert add_signed_ns(0, std.i64.MAX) == 9_223_372_036_854_775_807u64
+    assert add_signed_ns(std.u64.MAX, std.i64.MAX) == std.u64.MAX
+
+    // drift_node with std.i64.MAX / std.i64.MIN and non-zero skew clamps cleanly without trapping
+    let clk: SimClock = SimClock.new(2, 1_000, 500_000)?
+    clk.set_skew_ns(0, 500_000)?
+    assert clk.drift_node(0, std.i64.MAX)? == 500_000
+    assert clk.drift_node(0, -1_000_000)? == -500_000
+    assert clk.drift_node(0, std.i64.MIN)? == -500_000
+    assert clk.drift_node(0, 1_000_000)? == 500_000
+
+    let max_clk: SimClock = SimClock.new(1, 1_000, MAX_ALLOWED_SKEW_NS)?
+    max_clk.set_skew_ns(0, MAX_ALLOWED_SKEW_NS)?
+    assert max_clk.drift_node(0, std.i64.MAX)? == MAX_ALLOWED_SKEW_NS
+    assert max_clk.drift_node(0, std.i64.MIN)? == -MAX_ALLOWED_SKEW_NS
+
+    // NetworkConfig [0, std.u64.MAX] sends without trapping on (max - min) + 1
+    let full_cfg: NetworkConfig = NetworkConfig.new(0, std.u64.MAX, 0, 0, 0, 32)?
+    let net: SimNetwork = SimNetwork.new(2, full_cfg)?
+    let rng: Rng = Rng.new(99)
+    let ref_rng: Rng = Rng.new(99)
+    for _ in 0..8 {
+        assert net.send(0, 1, [7u8], 0, mut rng)? == SendOutcome.Queued
+        let expected_lat: u64 = ref_rng.next_u64()
+        let due: Vec<Packet> = net.deliver_due(std.u64.MAX)
+        assert due.len() == 1
+        assert due[0].deliver_at_ns == expected_lat
+    }
+
+    // Also verify [0, std.u64.MAX] with reordering and duplication enabled never traps
+    let wild_cfg: NetworkConfig = NetworkConfig.new(0, std.u64.MAX, 0, 10_000, 10_000, 32)?
+    net.set_config(wild_cfg)?
+    assert net.send(0, 1, [8u8], 100, mut rng)? == SendOutcome.QueuedWithDuplicate
+    let wild_due: Vec<Packet> = net.deliver_due(std.u64.MAX)
+    assert wild_due.len() == 2
+}
+
+// =============================================================================
+// 9. Timed VM Fuzz Test (`blood test --fuzz 5s`)
 // =============================================================================
 
 test "fuzz SwarmContext operations never panic or violate internal invariants" (seed: u64, mut t: std.Tape) {

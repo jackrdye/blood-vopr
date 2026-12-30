@@ -228,6 +228,9 @@ pub fn SimNetwork.is_partitioned(net: SimNetwork, from: u64, to: u64) -> bool fa
 
 priv fn sample_latency_ns(cfg: NetworkConfig, mut rng: Rng) -> u64 {
     let span: u64 = cfg.max_latency_ns - cfg.min_latency_ns
+    if span == U64_MAX {
+        return rng.next_u64()
+    }
     cfg.min_latency_ns + rng.next_below(span + 1)
 }
 
