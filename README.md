@@ -1,10 +1,32 @@
-# `blood-vopr`
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.svg" />
+    <img src="assets/banner-dark.svg" alt="blood-vopr — Reusable deterministic simulation testing (DST) & fault-injection framework" width="100%" />
+  </picture>
+</div>
 
-**A pure, deterministic, zero-capability (`caps: []`), zero-float Deterministic Simulation Testing (DST) & fault-injection framework written in [Blood](https://github.com/anomalyco/blood).**
+<p align="center">
+  <strong>Reusable deterministic simulation testing (DST) &amp; fault-injection framework.</strong>
+</p>
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.28`). Inspired by TigerBeetle's VOPR and FoundationDB simulation (unaffiliated). Not audited and not intended for production workloads yet.
+<p align="center">
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.26-dc2626?style=flat-square" alt="Blood 0.0.26" /></a>
+  <img src="https://img.shields.io/badge/caps-none%20%5B%5D-dc2626?style=flat-square" alt="caps: []" />
+  <a href="https://github.com/jackrdye/blood-mutants"><img src="https://img.shields.io/badge/mutants-96.02%25-238636?style=flat-square" alt="Mutation kill rate 96.02%" /></a>
+  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-1f6feb?style=flat-square" alt="MIT OR Apache-2.0" /></a>
+</p>
 
-Verify distributed systems, consensus engines, storage layers, or network protocols from a single `u64` seed with **zero `.Net`, `.Fs`, `.Clock`, `.Env`, or `.Process` host capabilities** — making deterministic replay a compile-time property of `package.blood`.
+<p align="center">
+  <a href="#worked-demo-single-seed-chaos-to-heal-simulation-with-disk-fsync--invariants">Demo</a> ·
+  <a href="#install">Quickstart</a> ·
+  <a href="#verification--performance-scorecard">Scorecard</a> ·
+  <a href="#architecture--modules-v010">Architecture</a> ·
+  <a href="https://github.com/jackrdye?tab=repositories">All Blood Tools</a>
+</p>
+
+> [!WARNING]
+> **Pre-alpha / unaudited.** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for production real-money funds — use synthetic data only.
 
 ## Worked Demo: Single-Seed Chaos-to-Heal Simulation with Disk Fsync & Invariants
 
