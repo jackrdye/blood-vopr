@@ -1,0 +1,722 @@
+namespace blood_vopr
+
+priv const STREAM_NETWORK: u64 = 0x4E45_5457_4F52_4B01u64
+priv const STREAM_DISK: u64 = 0x4449_534B_5354_5202u64
+priv const STREAM_CLOCK: u64 = 0x434C_4F43_4B53_5403u64
+priv const STREAM_FAULTS: u64 = 0x4641_554C_5453_5404u64
+priv const STREAM_WORKLOAD: u64 = 0x574F_524B_4C4F_4105u64
+
+/// Runtime lifecycle status of a simulated node.
+@derive(Copy, Eq, Show)
+pub enum NodeStatus {
+    Running
+    Crashed
+    Recovering
+}
+
+/// Two-phase simulation schedule: fault injection followed by healing for liveness checks.
+@derive(Copy, Eq, Show)
+pub enum FaultPhase {
+    Chaos
+    Heal
+}
+
+/// Per-node lifecycle tracking inside `SwarmContext`.
+@derive(Copy, Eq, Show)
+pub struct NodeLifecycle {
+    pub status: NodeStatus
+    pub recover_at_tick: u64
+    pub crash_count: u64
+    pub recovery_count: u64
+}
+
+/// Reusable fault-injection schedule and subsystem parameters for `SwarmContext`.
+@derive(Eq, Show)
+pub struct FaultProfile {
+    pub network: NetworkConfig
+    pub disk: DiskConfig
+    pub max_clock_skew_ns: i64
+    pub tick_ns: u64
+    pub chaos_ticks: u64
+    pub heal_ticks: u64
+    pub partition_bps: u32
+    pub partition_duration_ticks: u64
+    pub crash_bps: u32
+    pub crash_duration_ticks: u64
+    pub bitflip_bps: u32
+}
+
+/// Validates all fields of a `FaultProfile`.
+pub fn FaultProfile.validate(p: FaultProfile) fails { Error } {
+    let _ = NetworkConfig.new(
+        p.network.min_latency_ns,
+        p.network.max_latency_ns,
+        p.network.drop_bps,
+        p.network.dup_bps,
+        p.network.reorder_bps,
+        p.network.max_in_flight,
+    )?
+    let _ = DiskConfig.new(
+        p.disk.bitflip_bps,
+        p.disk.torn_write_bps,
+        p.disk.drop_unfsynced_on_crash,
+        p.disk.max_sectors,
+    )?
+    if p.tick_ns == 0 {
+        fail Error.InvalidStepNs
+    }
+    if p.max_clock_skew_ns < 0 || p.max_clock_skew_ns > MAX_ALLOWED_SKEW_NS {
+        fail Error.InvalidSkewBound
+    }
+    if p.partition_bps > BPS_MAX || p.crash_bps > BPS_MAX || p.bitflip_bps > BPS_MAX {
+        fail Error.InvalidBps
+    }
+    if p.chaos_ticks == 0 && p.heal_ticks == 0 {
+        fail Error.InvalidProfile
+    }
+}
+
+/// Calm baseline preset: zero injected faults, deterministic reliable delivery and storage.
+pub fn FaultProfile.calm() -> FaultProfile {
+    FaultProfile {
+        network: NetworkConfig.reliable(),
+        disk: DiskConfig {
+            bitflip_bps: 0,
+            torn_write_bps: 0,
+            drop_unfsynced_on_crash: true,
+            max_sectors: 64,
+        },
+        max_clock_skew_ns: 0,
+        tick_ns: 1_000_000,
+        chaos_ticks: 100,
+        heal_ticks: 40,
+        partition_bps: 0,
+        partition_duration_ticks: 0,
+        crash_bps: 0,
+        crash_duration_ticks: 0,
+        bitflip_bps: 0,
+    }
+}
+
+/// Balanced VOPR chaos preset: drops, dups, reordering, partitions, crashes, torn writes, and skew.
+pub fn FaultProfile.chaotic() -> FaultProfile {
+    FaultProfile {
+        network: NetworkConfig.chaotic(),
+        disk: DiskConfig {
+            bitflip_bps: 100,
+            torn_write_bps: 1_500,
+            drop_unfsynced_on_crash: true,
+            max_sectors: 64,
+        },
+        max_clock_skew_ns: 5_000_000,
+        tick_ns: 1_000_000,
+        chaos_ticks: 150,
+        heal_ticks: 60,
+        partition_bps: 400,
+        partition_duration_ticks: 12,
+        crash_bps: 300,
+        crash_duration_ticks: 6,
+        bitflip_bps: 150,
+    }
+}
+
+/// High-churn network partition & reordering storm preset.
+pub fn FaultProfile.partition_storm() -> FaultProfile {
+    FaultProfile {
+        network: NetworkConfig {
+            min_latency_ns: 1_000_000,
+            max_latency_ns: 12_000_000,
+            drop_bps: 1_500,
+            dup_bps: 1_200,
+            reorder_bps: 4_000,
+            max_in_flight: 4_096,
+        },
+        disk: DiskConfig {
+            bitflip_bps: 0,
+            torn_write_bps: 500,
+            drop_unfsynced_on_crash: true,
+            max_sectors: 64,
+        },
+        max_clock_skew_ns: 10_000_000,
+        tick_ns: 1_000_000,
+        chaos_ticks: 160,
+        heal_ticks: 80,
+        partition_bps: 1_500,
+        partition_duration_ticks: 18,
+        crash_bps: 200,
+        crash_duration_ticks: 5,
+        bitflip_bps: 0,
+    }
+}
+
+/// Storage-focused fault preset: heavy crashes, unfsynced drops, torn writes, and bitflips.
+pub fn FaultProfile.disk_gremlins() -> FaultProfile {
+    FaultProfile {
+        network: NetworkConfig {
+            min_latency_ns: 1_000_000,
+            max_latency_ns: 3_000_000,
+            drop_bps: 300,
+            dup_bps: 300,
+            reorder_bps: 500,
+            max_in_flight: 4_096,
+        },
+        disk: DiskConfig {
+            bitflip_bps: 250,
+            torn_write_bps: 3_500,
+            drop_unfsynced_on_crash: true,
+            max_sectors: 64,
+        },
+        max_clock_skew_ns: 2_000_000,
+        tick_ns: 1_000_000,
+        chaos_ticks: 150,
+        heal_ticks: 60,
+        partition_bps: 200,
+        partition_duration_ticks: 8,
+        crash_bps: 900,
+        crash_duration_ticks: 4,
+        bitflip_bps: 200,
+    }
+}
+
+/// Events produced by a single deterministic tick of `SwarmContext.step_tick`.
+@derive(Eq, Show)
+pub struct TickEvents {
+    pub tick: u64
+    pub now_ns: u64
+    pub phase: FaultPhase
+    pub entered_heal_phase: bool
+    pub crashed_nodes: Vec<u64>
+    pub recovered_nodes: Vec<u64>
+    pub partitioned_nodes: Vec<u64>
+    pub healed_partitions: bool
+    pub due_timers: Vec<TimerEvent>
+    pub delivered_packets: Vec<Packet>
+}
+
+/// Complete deterministic summary report produced by `SwarmContext.report`.
+@derive(Eq, Show)
+pub struct SimReport {
+    pub seed: u64
+    pub node_count: u64
+    pub ticks_executed: u64
+    pub messages_sent: u64
+    pub messages_delivered: u64
+    pub messages_dropped_fault: u64
+    pub messages_dropped_partition: u64
+    pub messages_dropped_backpressure: u64
+    pub messages_dropped_crashed: u64
+    pub messages_duplicated: u64
+    pub crashes: u64
+    pub recoveries: u64
+    pub partitions_injected: u64
+    pub disk_writes: u64
+    pub disk_fsyncs: u64
+    pub disk_torn_writes: u64
+    pub disk_bitflips: u64
+    pub invariant_checks_passed: u64
+    pub trace_hash: u64
+    pub first_violation: Option<InvariantViolation>
+}
+
+/// Unified deterministic simulation context wiring forked PRNG streams, clock/timers,
+/// fault-injecting network, per-node disks, node lifecycles, and two-phase fault schedules.
+@derive(Eq, Show)
+pub struct SwarmContext {
+    seed: u64
+    node_count: u64
+    profile: FaultProfile
+    tick: u64
+    phase: FaultPhase
+    net_rng: Rng
+    disk_rng: Rng
+    clock_rng: Rng
+    fault_rng: Rng
+    workload_rng: Rng
+    clock: SimClock
+    timers: TimerQueue
+    network: SimNetwork
+    disks: Vec<SimDisk>
+    nodes: Vec<NodeLifecycle>
+    partition_active: bool
+    partition_heal_tick: u64
+    partitions_injected: u64
+    messages_dropped_crashed: u64
+    invariant_checks_passed: u64
+    trace_hash: u64
+    first_violation: Option<InvariantViolation>
+}
+
+/// Initializes a deterministic `SwarmContext` from a single `u64` seed.
+pub fn SwarmContext.new(seed: u64, node_count: u64, profile: FaultProfile) -> SwarmContext fails { Error } {
+    profile.validate()?
+    let clock: SimClock = SimClock.new(node_count, profile.tick_ns, profile.max_clock_skew_ns)?
+
+    let root_rng: Rng = Rng.new(seed)
+    let net_rng: Rng = root_rng.fork(STREAM_NETWORK)
+    let disk_rng: Rng = root_rng.fork(STREAM_DISK)
+    let clock_rng: Rng = root_rng.fork(STREAM_CLOCK)
+    let fault_rng: Rng = root_rng.fork(STREAM_FAULTS)
+    let workload_rng: Rng = root_rng.fork(STREAM_WORKLOAD)
+
+    clock.randomize_skews(mut clock_rng)
+
+    let network: SimNetwork = SimNetwork.new(node_count, profile.network)?
+    let disks: Vec<SimDisk> = Vec.with_capacity(node_count)
+    let nodes: Vec<NodeLifecycle> = Vec.with_capacity(node_count)
+    for _ in 0..node_count {
+        disks.push(SimDisk.new(profile.disk)?)
+        nodes.push(NodeLifecycle {
+            status: NodeStatus.Running,
+            recover_at_tick: 0,
+            crash_count: 0,
+            recovery_count: 0,
+        })
+    }
+
+    let initial_phase: FaultPhase = if profile.chaos_ticks == 0 {
+        FaultPhase.Heal
+    } else {
+        FaultPhase.Chaos
+    }
+
+    SwarmContext {
+        seed,
+        node_count,
+        profile: profile.clone(),
+        tick: 0,
+        phase: initial_phase,
+        net_rng,
+        disk_rng,
+        clock_rng,
+        fault_rng,
+        workload_rng,
+        clock,
+        timers: TimerQueue.new(),
+        network,
+        disks,
+        nodes,
+        partition_active: false,
+        partition_heal_tick: 0,
+        partitions_injected: 0,
+        messages_dropped_crashed: 0,
+        invariant_checks_passed: 0,
+        trace_hash: seed,
+        first_violation: .None,
+    }
+}
+
+pub fn SwarmContext.seed(s: SwarmContext) -> u64 { s.seed }
+pub fn SwarmContext.node_count(s: SwarmContext) -> u64 { s.node_count }
+pub fn SwarmContext.tick(s: SwarmContext) -> u64 { s.tick }
+pub fn SwarmContext.now_ns(s: SwarmContext) -> u64 { s.clock.now_ns() }
+pub fn SwarmContext.phase(s: SwarmContext) -> FaultPhase { s.phase }
+pub fn SwarmContext.total_ticks(s: SwarmContext) -> u64 { s.profile.chaos_ticks + s.profile.heal_ticks }
+pub fn SwarmContext.is_done(s: SwarmContext) -> bool { s.tick >= s.total_ticks() }
+pub fn SwarmContext.trace_hash(s: SwarmContext) -> u64 { s.trace_hash }
+pub fn SwarmContext.has_violation(s: SwarmContext) -> bool { s.first_violation.is_some() }
+
+pub fn SwarmContext.first_violation(s: SwarmContext) -> Option<InvariantViolation> {
+    s.first_violation.clone()
+}
+
+pub fn SwarmContext.node_status(s: SwarmContext, node: u64) -> NodeStatus fails { Error } {
+    if node >= s.node_count {
+        fail Error.InvalidNodeId
+    }
+    s.nodes[node].status
+}
+
+pub fn SwarmContext.is_node_running(s: SwarmContext, node: u64) -> bool fails { Error } {
+    s.node_status(node)? == NodeStatus.Running
+}
+
+pub fn SwarmContext.node_time_ns(s: SwarmContext, node: u64) -> u64 fails { Error } {
+    s.clock.node_time_ns(node)?
+}
+
+pub fn SwarmContext.network_stats(s: SwarmContext) -> NetworkStats {
+    s.network.stats()
+}
+
+pub fn SwarmContext.disk_stats(s: SwarmContext, node: u64) -> DiskStats fails { Error } {
+    if node >= s.node_count {
+        fail Error.InvalidNodeId
+    }
+    s.disks[node].stats()
+}
+
+/// Generates a workload `u64` from the isolated workload PRNG stream.
+pub fn SwarmContext.workload_next_u64(mut s: SwarmContext) -> u64 {
+    s.workload_rng.next_u64()
+}
+
+/// Generates an unbiased workload integer in `[lo, hi_excl)` from the isolated workload stream.
+pub fn SwarmContext.workload_range(mut s: SwarmContext, lo: u64, hi_excl: u64) -> u64 fails { Error } {
+    s.workload_rng.next_range(lo, hi_excl)?
+}
+
+/// Evaluates a workload basis-point roll using the isolated workload stream.
+pub fn SwarmContext.workload_chance_bps(mut s: SwarmContext, bps: u32) -> bool {
+    s.workload_rng.chance_bps(bps)
+}
+
+/// Sends `payload` over the simulated network using the isolated network PRNG stream.
+pub fn SwarmContext.send(
+    mut s: SwarmContext,
+    from: u64,
+    to: u64,
+    move payload: Vec<u8>,
+) -> SendOutcome fails { Error } {
+    let outcome: SendOutcome = s.network.send(from, to, move payload, s.clock.now_ns(), mut s.net_rng)?
+    s.trace_hash = mix_trace_hash(s.trace_hash, (from << 16) ^ to ^ (s.network.stats().sent << 32))
+    outcome
+}
+
+/// Schedules a timer for `node` firing `delay_ns` after the current global simulated clock.
+pub fn SwarmContext.schedule_timer(
+    mut s: SwarmContext,
+    node: u64,
+    delay_ns: u64,
+    tag: u64,
+) -> u64 fails { Error } {
+    if node >= s.node_count {
+        fail Error.InvalidNodeId
+    }
+    s.timers.schedule_after(s.clock.now_ns(), node, delay_ns, tag)
+}
+
+/// Writes `data` to `node`'s buffered disk sector (durable only after `fsync_node`).
+pub fn SwarmContext.write_sector(
+    mut s: SwarmContext,
+    node: u64,
+    sector: u64,
+    data: [u8],
+) fails { Error } {
+    if node >= s.node_count {
+        fail Error.InvalidNodeId
+    }
+    s.disks[node].write_sector(sector, data)?
+}
+
+/// Flushes `node`'s buffered disk writes to durable storage using the isolated disk stream.
+pub fn SwarmContext.fsync_node(mut s: SwarmContext, node: u64) -> u64 fails { Error } {
+    if node >= s.node_count {
+        fail Error.InvalidNodeId
+    }
+    let flushed: u64 = s.disks[node].fsync(mut s.disk_rng)
+    s.trace_hash = mix_trace_hash(s.trace_hash, 50_000 + node * 31 + flushed)
+    flushed
+}
+
+/// Reads `sector` from `node`'s simulated disk.
+pub fn SwarmContext.read_sector(
+    mut s: SwarmContext,
+    node: u64,
+    sector: u64,
+) -> Option<Vec<u8>> fails { Error } {
+    if node >= s.node_count {
+        fail Error.InvalidNodeId
+    }
+    s.disks[node].read_sector(sector)?
+}
+
+/// Immediately crashes `node`, crashes its disk, cancels its pending timers, and schedules recovery.
+pub fn SwarmContext.crash_node(
+    mut s: SwarmContext,
+    node: u64,
+    recover_after_ticks: u64,
+) fails { Error } {
+    if node >= s.node_count {
+        fail Error.InvalidNodeId
+    }
+    s.nodes[node].status = NodeStatus.Crashed
+    s.nodes[node].recover_at_tick = sat_add_u64(s.tick, std.num.max(recover_after_ticks, 1))
+    s.nodes[node].crash_count += 1
+    s.disks[node].crash(mut s.disk_rng)
+    let _ = s.timers.cancel_node(node)
+    s.trace_hash = mix_trace_hash(s.trace_hash, 20_000 + s.tick * 13 + node)
+}
+
+/// Transitions a `Crashed` node into `Recovering`.
+pub fn SwarmContext.begin_recovery(mut s: SwarmContext, node: u64) fails { Error } {
+    if node >= s.node_count {
+        fail Error.InvalidNodeId
+    }
+    if s.nodes[node].status == NodeStatus.Crashed {
+        s.nodes[node].status = NodeStatus.Recovering
+        s.trace_hash = mix_trace_hash(s.trace_hash, 24_000 + s.tick * 13 + node)
+    }
+}
+
+/// Completes recovery for a `Crashed` or `Recovering` node, returning it to `Running`.
+pub fn SwarmContext.finish_recovery(mut s: SwarmContext, node: u64) fails { Error } {
+    if node >= s.node_count {
+        fail Error.InvalidNodeId
+    }
+    if s.nodes[node].status != NodeStatus.Running {
+        s.nodes[node].status = NodeStatus.Running
+        s.nodes[node].recover_at_tick = 0
+        s.nodes[node].recovery_count += 1
+        s.trace_hash = mix_trace_hash(s.trace_hash, 25_000 + s.tick * 11 + node)
+    }
+}
+
+/// Checks an invariant, incrementing `invariant_checks_passed` on success or capturing
+/// the first reproducible `InvariantViolation { seed, tick, name, detail }` on failure.
+pub fn SwarmContext.check_invariant(
+    mut s: SwarmContext,
+    cond: bool,
+    name: str,
+    detail: str,
+) -> bool {
+    if cond {
+        s.invariant_checks_passed += 1
+        true
+    } else {
+        if s.first_violation.is_none() {
+            s.first_violation = .Some(InvariantViolation {
+                seed: s.seed,
+                tick: s.tick,
+                name: name.clone(),
+                detail: detail.clone(),
+            })
+        }
+        false
+    }
+}
+
+/// Checks an invariant and fails with `Error.InvariantFailed` if violated.
+pub fn SwarmContext.assert_invariant(
+    mut s: SwarmContext,
+    cond: bool,
+    name: str,
+    detail: str,
+) fails { Error } {
+    if !s.check_invariant(cond, name, detail) {
+        fail Error.InvariantFailed
+    }
+}
+
+priv fn running_node_ids(nodes: [NodeLifecycle]) -> Vec<u64> {
+    let running: Vec<u64> = []
+    for i in 0..nodes.len() {
+        if nodes[i].status == NodeStatus.Running {
+            running.push(i)
+        }
+    }
+    running
+}
+
+/// Advances the simulation by one deterministic tick:
+/// 1. Advances `SimClock` by `profile.tick_ns`.
+/// 2. Transitions from `Chaos` to `Heal` at `tick == profile.chaos_ticks` (healing all
+///    partitions, recovering all nodes, and switching network delivery to reliable).
+/// 3. During `Chaos`, runs scheduled recoveries, partition healing/injection, node crashes,
+///    disk bitflips, and bounded clock drift.
+/// 4. Polls due timers and delivers due packets (dropping packets addressed to `Crashed` nodes).
+pub fn SwarmContext.step_tick(mut s: SwarmContext) -> TickEvents fails { Error } {
+    let current_tick: u64 = s.tick
+    let now_ns: u64 = s.clock.tick()
+
+    let entered_heal_phase: bool = false
+    let crashed_nodes: Vec<u64> = []
+    let recovered_nodes: Vec<u64> = []
+    let partitioned_nodes: Vec<u64> = []
+    let healed_partitions: bool = false
+
+    // Phase transition: Chaos -> Heal
+    if s.phase == FaultPhase.Chaos && current_tick >= s.profile.chaos_ticks {
+        s.phase = FaultPhase.Heal
+        entered_heal_phase = true
+        s.network.heal_all()
+        if s.partition_active {
+            s.partition_active = false
+            healed_partitions = true
+        }
+        let heal_cfg: NetworkConfig = NetworkConfig {
+            min_latency_ns: s.profile.network.min_latency_ns,
+            max_latency_ns: s.profile.network.min_latency_ns,
+            drop_bps: 0,
+            dup_bps: 0,
+            reorder_bps: 0,
+            max_in_flight: s.profile.network.max_in_flight,
+        }
+        s.network.set_config(heal_cfg)?
+        let heal_disk_cfg: DiskConfig = DiskConfig {
+            bitflip_bps: 0,
+            torn_write_bps: 0,
+            drop_unfsynced_on_crash: s.profile.disk.drop_unfsynced_on_crash,
+            max_sectors: s.profile.disk.max_sectors,
+        }
+        for i in 0..s.node_count {
+            s.disks[i].set_config(heal_disk_cfg)?
+            if s.nodes[i].status != NodeStatus.Running {
+                s.nodes[i].status = NodeStatus.Running
+                s.nodes[i].recover_at_tick = 0
+                s.nodes[i].recovery_count += 1
+                recovered_nodes.push(i)
+            }
+        }
+        s.trace_hash = mix_trace_hash(s.trace_hash, 90_000 + current_tick)
+    }
+
+    if s.phase == FaultPhase.Chaos {
+        // 1. Advance Recovering -> Running and Crashed -> Recovering when due.
+        for i in 0..s.node_count {
+            if s.nodes[i].status == NodeStatus.Recovering {
+                s.nodes[i].status = NodeStatus.Running
+                s.nodes[i].recover_at_tick = 0
+                s.nodes[i].recovery_count += 1
+                recovered_nodes.push(i)
+                s.trace_hash = mix_trace_hash(s.trace_hash, 25_000 + current_tick * 11 + i)
+            } else if s.nodes[i].status == NodeStatus.Crashed && current_tick >= s.nodes[i].recover_at_tick {
+                s.nodes[i].status = NodeStatus.Recovering
+                s.trace_hash = mix_trace_hash(s.trace_hash, 24_000 + current_tick * 13 + i)
+            }
+        }
+
+        // 2. Heal expired partitions.
+        if s.partition_active && current_tick >= s.partition_heal_tick {
+            s.network.heal_all()
+            s.partition_active = false
+            healed_partitions = true
+            s.trace_hash = mix_trace_hash(s.trace_hash, 15_000 + current_tick)
+        }
+
+        // 3. Inject deterministic asymmetric or symmetric node partition.
+        if s.node_count > 1 && s.fault_rng.chance_bps(s.profile.partition_bps) {
+            let victim: u64 = s.fault_rng.next_below(s.node_count)
+            for peer in 0..s.node_count {
+                if peer != victim {
+                    s.network.partition_link(victim, peer)?
+                    if s.fault_rng.next_below(2) == 0 {
+                        s.network.partition_link(peer, victim)?
+                    }
+                }
+            }
+            s.partition_active = true
+            let dur: u64 = std.num.max(s.profile.partition_duration_ticks, 1)
+            s.partition_heal_tick = sat_add_u64(current_tick, dur)
+            s.partitions_injected += 1
+            partitioned_nodes.push(victim)
+            s.trace_hash = mix_trace_hash(s.trace_hash, 10_000 + current_tick * 17 + victim)
+        }
+
+        // 4. Inject node crash (preserving at least one running node when node_count > 1).
+        let running: Vec<u64> = running_node_ids(s.nodes)
+        if running.len() > 1 && s.fault_rng.chance_bps(s.profile.crash_bps) {
+            let victim: u64 = running[s.fault_rng.next_below(running.len())]
+            let dur: u64 = std.num.max(s.profile.crash_duration_ticks, 1)
+            s.crash_node(victim, dur)?
+            crashed_nodes.push(victim)
+        }
+
+        // 5. Inject probabilistic durable disk bitflip.
+        if s.fault_rng.chance_bps(s.profile.bitflip_bps) {
+            let target_node: u64 = s.fault_rng.next_below(s.node_count)
+            let durable: Vec<u64> = s.disks[target_node].durable_sectors()
+            if !durable.is_empty() {
+                let sec: u64 = durable[s.disk_rng.next_below(durable.len())]
+                if s.disks[target_node].read_durable(sec)? is .Some(bytes) {
+                    if !bytes.is_empty() {
+                        let byte_idx: u64 = s.disk_rng.next_below(bytes.len())
+                        let bit: u8 = s.disk_rng.next_below(8).to_u8()
+                        s.disks[target_node].inject_bitflip(sec, byte_idx, bit)?
+                        s.trace_hash = mix_trace_hash(s.trace_hash, 60_000 + target_node * 97 + sec)
+                    }
+                }
+            }
+        }
+
+        // 6. Apply small bounded clock drift on one node.
+        if s.profile.max_clock_skew_ns > 0 {
+            let node: u64 = s.clock_rng.next_below(s.node_count)
+            let step: i64 = std.num.max(s.profile.max_clock_skew_ns / 10, 1)
+            let delta: i64 = if s.clock_rng.next_below(2) == 0 { step } else { -step }
+            let _ = s.clock.drift_node(node, delta)?
+        }
+    }
+
+    // 7. Poll due timers (suppressing timers for crashed nodes).
+    let raw_timers: Vec<TimerEvent> = s.timers.poll_due(now_ns)
+    let due_timers: Vec<TimerEvent> = []
+    for ev in move raw_timers {
+        if s.nodes[ev.node].status != NodeStatus.Crashed {
+            due_timers.push(ev)
+        }
+    }
+
+    // 8. Deliver due network packets (dropping packets addressed to Crashed nodes).
+    let raw_packets: Vec<Packet> = s.network.deliver_due(now_ns)
+    let delivered_packets: Vec<Packet> = []
+    for pkt in move raw_packets {
+        if s.nodes[pkt.to].status == NodeStatus.Crashed {
+            s.messages_dropped_crashed += 1
+        } else {
+            delivered_packets.push(move pkt)
+        }
+    }
+
+    s.trace_hash = mix_trace_hash(
+        s.trace_hash,
+        current_tick ^ (delivered_packets.len() << 12) ^ (due_timers.len() << 24),
+    )
+    s.tick = current_tick + 1
+
+    TickEvents {
+        tick: current_tick,
+        now_ns,
+        phase: s.phase,
+        entered_heal_phase,
+        crashed_nodes,
+        recovered_nodes,
+        partitioned_nodes,
+        healed_partitions,
+        due_timers,
+        delivered_packets,
+    }
+}
+
+/// Aggregates complete deterministic counters and trace hash into a `SimReport`.
+pub fn SwarmContext.report(s: SwarmContext) -> SimReport {
+    let net: NetworkStats = s.network.stats()
+    let crashes: u64 = 0
+    let recoveries: u64 = 0
+    let disk_writes: u64 = 0
+    let disk_fsyncs: u64 = 0
+    let disk_torn_writes: u64 = 0
+    let disk_bitflips: u64 = 0
+
+    for i in 0..s.node_count {
+        crashes += s.nodes[i].crash_count
+        recoveries += s.nodes[i].recovery_count
+        let ds: DiskStats = s.disks[i].stats()
+        disk_writes += ds.writes
+        disk_fsyncs += ds.fsyncs
+        disk_torn_writes += ds.torn_writes
+        disk_bitflips += ds.bitflips_injected
+    }
+
+    SimReport {
+        seed: s.seed,
+        node_count: s.node_count,
+        ticks_executed: s.tick,
+        messages_sent: net.sent,
+        messages_delivered: net.delivered - s.messages_dropped_crashed,
+        messages_dropped_fault: net.dropped_fault,
+        messages_dropped_partition: net.dropped_partition,
+        messages_dropped_backpressure: net.dropped_backpressure,
+        messages_dropped_crashed: s.messages_dropped_crashed,
+        messages_duplicated: net.duplicated,
+        crashes,
+        recoveries,
+        partitions_injected: s.partitions_injected,
+        disk_writes,
+        disk_fsyncs,
+        disk_torn_writes,
+        disk_bitflips,
+        invariant_checks_passed: s.invariant_checks_passed,
+        trace_hash: s.trace_hash,
+        first_violation: s.first_violation.clone(),
+    }
+}

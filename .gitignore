@@ -1,0 +1,11 @@
+.blood/
+.blood-db/
+target/
+.DS_Store
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj

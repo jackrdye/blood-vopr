@@ -1,0 +1,94 @@
+namespace blood_vopr
+
+/// Basis-points denominator representing 100.00% (`10_000` bps = 100%).
+pub const BPS_MAX: u32 = 10_000
+
+/// Maximum allowed clock skew magnitude (`10^12` ns = 1,000 seconds) so signed arithmetic never overflows.
+pub const MAX_ALLOWED_SKEW_NS: i64 = 1_000_000_000_000
+
+/// Maximum `u64` value for saturating nanosecond arithmetic.
+pub const U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+/// Recoverable configuration, bounds, and simulation errors.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InvalidRange
+    InvalidBps
+    InvalidNodeCount
+    InvalidNodeId
+    InvalidStepNs
+    InvalidSkewBound
+    SkewOutOfBounds
+    InvalidLatencyRange
+    InvalidCapacity
+    InvalidSectorCount
+    InvalidSector
+    SectorNotDurable
+    InvalidByteOffset
+    InvalidBitIndex
+    InvalidProfile
+    InvariantFailed
+}
+
+/// Exact reproducible failure record emitted when a simulated invariant fails.
+@derive(Eq, Show)
+pub struct InvariantViolation {
+    pub seed: u64
+    pub tick: u64
+    pub name: str
+    pub detail: str
+}
+
+/// Formats an `InvariantViolation` into a single deterministic diagnostic line.
+pub fn InvariantViolation.format(v: InvariantViolation) -> str {
+    "invariant violation [seed=${v.seed}, tick=${v.tick}] ${v.name}: ${v.detail}"
+}
+
+/// Generic routed message envelope for typed protocols running over simulated time.
+@derive(Copy, Eq, Show)
+pub struct Envelope<M> {
+    pub id: u64
+    pub from: u64
+    pub to: u64
+    pub deliver_at_ns: u64
+    pub msg: M
+}
+
+/// Byte-payload network packet delivered by `SimNetwork`.
+@derive(Eq, Show)
+pub struct Packet {
+    pub id: u64
+    pub from: u64
+    pub to: u64
+    pub deliver_at_ns: u64
+    pub payload: Vec<u8>
+}
+
+/// Saturating `u64` addition preventing wraparound on simulated nanosecond timestamps.
+pub fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if b > U64_MAX - a {
+        U64_MAX
+    } else {
+        a + b
+    }
+}
+
+/// Adds a bounded signed nanosecond offset to an unsigned base timestamp, clamping at `0` and `U64_MAX`.
+pub fn add_signed_ns(base: u64, offset_ns: i64) -> u64 {
+    if offset_ns >= 0 {
+        sat_add_u64(base, offset_ns.to_u64())
+    } else {
+        let mag: u64 = (-offset_ns).to_u64()
+        if mag >= base {
+            0
+        } else {
+            base - mag
+        }
+    }
+}
+
+/// Deterministic 64-bit mixing step used for simulation trace digests.
+pub fn mix_trace_hash(acc: u64, value: u64) -> u64 {
+    let x: u64 = acc ^ value.wrapping_add(0x9E37_79B9_7F4A_7C15u64)
+    x.wrapping_mul(0xBF58_476D_1CE4_E5B9u64) ^ (x >> 27)
+}

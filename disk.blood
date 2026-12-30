@@ -1,0 +1,314 @@
+namespace blood_vopr
+
+/// Fault-injection parameters for `SimDisk`.
+@derive(Copy, Eq, Show)
+pub struct DiskConfig {
+    pub bitflip_bps: u32
+    pub torn_write_bps: u32
+    pub drop_unfsynced_on_crash: bool
+    pub max_sectors: u64
+}
+
+/// Validates and constructs a `DiskConfig`.
+pub fn DiskConfig.new(
+    bitflip_bps: u32,
+    torn_write_bps: u32,
+    drop_unfsynced_on_crash: bool,
+    max_sectors: u64,
+) -> DiskConfig fails { Error } {
+    if bitflip_bps > BPS_MAX || torn_write_bps > BPS_MAX {
+        fail Error.InvalidBps
+    }
+    if max_sectors == 0 {
+        fail Error.InvalidSectorCount
+    }
+    DiskConfig {
+        bitflip_bps,
+        torn_write_bps,
+        drop_unfsynced_on_crash,
+        max_sectors,
+    }
+}
+
+/// Reliable disk preset with standard crash semantics (unfsynced writes dropped, zero corruption).
+pub fn DiskConfig.reliable(max_sectors: u64) -> DiskConfig fails { Error } {
+    DiskConfig.new(0, 0, true, max_sectors)?
+}
+
+/// Aggressive disk fault preset (unfsynced drops, torn prefix writes, and bitflips).
+pub fn DiskConfig.gremlins(max_sectors: u64) -> DiskConfig fails { Error } {
+    DiskConfig.new(300, 2_500, true, max_sectors)?
+}
+
+/// Cumulative counters tracked by `SimDisk`.
+@derive(Copy, Eq, Show)
+pub struct DiskStats {
+    pub writes: u64
+    pub fsyncs: u64
+    pub reads: u64
+    pub crashes: u64
+    pub dropped_unfsynced: u64
+    pub torn_writes: u64
+    pub bitflips_injected: u64
+}
+
+priv fn empty_disk_stats() -> DiskStats {
+    DiskStats {
+        writes: 0,
+        fsyncs: 0,
+        reads: 0,
+        crashes: 0,
+        dropped_unfsynced: 0,
+        torn_writes: 0,
+        bitflips_injected: 0,
+    }
+}
+
+@derive(Eq, Show)
+priv struct SectorSlot {
+    has_durable: bool
+    durable: Vec<u8>
+    has_pending: bool
+    pending: Vec<u8>
+}
+
+priv fn clone_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+/// Computes an exact 64-bit FNV-1a checksum over `data`.
+pub fn checksum_fnv1a(data: [u8]) -> u64 {
+    let hash: u64 = 0xCBF2_9CE4_8422_2325u64
+    for i in 0..data.len() {
+        hash = (hash ^ data[i].to_u64()).wrapping_mul(0x0000_0100_0000_01B3u64)
+    }
+    hash
+}
+
+/// Returns `true` iff `checksum_fnv1a(data) == expected`.
+pub fn verify_checksum(data: [u8], expected: u64) -> bool {
+    checksum_fnv1a(data) == expected
+}
+
+/// Appends an 8-byte little-endian FNV-1a checksum trailer to `payload`.
+pub fn frame_with_checksum(payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(payload.len() + 8)
+    for i in 0..payload.len() {
+        out.push(payload[i])
+    }
+    let sum: u64 = checksum_fnv1a(payload)
+    for shift_idx in 0..8 {
+        let byte: u8 = ((sum >> (shift_idx * 8)) & 0xFFu64).to_u8()
+        out.push(byte)
+    }
+    out
+}
+
+/// Verifies a byte buffer produced by `frame_with_checksum`.
+pub fn verify_framed(framed: [u8]) -> bool {
+    if framed.len() < 8 {
+        return false
+    }
+    let body_len: u64 = framed.len() - 8
+    let expected: u64 = 0
+    for shift_idx in 0..8 {
+        let b: u64 = framed[body_len + shift_idx].to_u64()
+        expected = expected | (b << (shift_idx * 8))
+    }
+    let actual: u64 = checksum_fnv1a(framed[0..body_len])
+    actual == expected
+}
+
+/// Fault-injecting simulated sector disk separating buffered writes from `fsync`ed durability.
+@derive(Eq, Show)
+pub struct SimDisk {
+    config: DiskConfig
+    sectors: Vec<SectorSlot>
+    stats: DiskStats
+}
+
+/// Creates a blank `SimDisk` with validated `config`.
+pub fn SimDisk.new(config: DiskConfig) -> SimDisk fails { Error } {
+    let validated: DiskConfig = DiskConfig.new(
+        config.bitflip_bps,
+        config.torn_write_bps,
+        config.drop_unfsynced_on_crash,
+        config.max_sectors,
+    )?
+    let sectors: Vec<SectorSlot> = Vec.with_capacity(validated.max_sectors)
+    for _ in 0..validated.max_sectors {
+        sectors.push(SectorSlot {
+            has_durable: false,
+            durable: [],
+            has_pending: false,
+            pending: [],
+        })
+    }
+    SimDisk {
+        config: validated,
+        sectors,
+        stats: empty_disk_stats(),
+    }
+}
+
+pub fn SimDisk.config(d: SimDisk) -> DiskConfig {
+    d.config
+}
+
+pub fn SimDisk.stats(d: SimDisk) -> DiskStats {
+    d.stats
+}
+
+/// Replaces the active `DiskConfig` after validation (preserving `max_sectors`).
+pub fn SimDisk.set_config(mut d: SimDisk, config: DiskConfig) fails { Error } {
+    if config.max_sectors != d.config.max_sectors {
+        fail Error.InvalidSectorCount
+    }
+    d.config = DiskConfig.new(
+        config.bitflip_bps,
+        config.torn_write_bps,
+        config.drop_unfsynced_on_crash,
+        config.max_sectors,
+    )?
+}
+
+/// Returns `true` if any sector has buffered writes awaiting `fsync`.
+pub fn SimDisk.has_pending_writes(d: SimDisk) -> bool {
+    for i in 0..d.sectors.len() {
+        if d.sectors[i].has_pending {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns a list of sector indices that currently hold durable data.
+pub fn SimDisk.durable_sectors(d: SimDisk) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..d.sectors.len() {
+        if d.sectors[i].has_durable {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// Stages `data` in the volatile write buffer for `sector` (not durable until `fsync`).
+pub fn SimDisk.write_sector(mut d: SimDisk, sector: u64, data: [u8]) fails { Error } {
+    if sector >= d.config.max_sectors {
+        fail Error.InvalidSector
+    }
+    d.sectors[sector].has_pending = true
+    d.sectors[sector].pending = clone_bytes(data)
+    d.stats.writes += 1
+}
+
+/// Flushes all buffered writes to durable storage, optionally injecting probabilistic bitflips.
+/// Returns the number of sectors flushed.
+pub fn SimDisk.fsync(mut d: SimDisk, mut rng: Rng) -> u64 {
+    let flushed: u64 = 0
+    for i in 0..d.sectors.len() {
+        if d.sectors[i].has_pending {
+            let bytes: Vec<u8> = std.mem.take(mut d.sectors[i].pending)
+            d.sectors[i].has_pending = false
+            if !bytes.is_empty() && rng.chance_bps(d.config.bitflip_bps) {
+                let byte_idx: u64 = rng.next_below(bytes.len())
+                let bit: u8 = rng.next_below(8).to_u8()
+                bytes[byte_idx] = bytes[byte_idx] ^ (1u8 << bit)
+                d.stats.bitflips_injected += 1
+            }
+            d.sectors[i].has_durable = true
+            d.sectors[i].durable = bytes
+            flushed += 1
+        }
+    }
+    d.stats.fsyncs += 1
+    flushed
+}
+
+/// Reads the visible contents of `sector` (pending buffered write if present, else durable state).
+pub fn SimDisk.read_sector(mut d: SimDisk, sector: u64) -> Option<Vec<u8>> fails { Error } {
+    if sector >= d.config.max_sectors {
+        fail Error.InvalidSector
+    }
+    d.stats.reads += 1
+    if d.sectors[sector].has_pending {
+        .Some(d.sectors[sector].pending.clone())
+    } else if d.sectors[sector].has_durable {
+        .Some(d.sectors[sector].durable.clone())
+    } else {
+        .None
+    }
+}
+
+/// Reads only the durable (`fsync`ed) state of `sector` without mutating read counters.
+pub fn SimDisk.read_durable(d: SimDisk, sector: u64) -> Option<Vec<u8>> fails { Error } {
+    if sector >= d.config.max_sectors {
+        fail Error.InvalidSector
+    }
+    if d.sectors[sector].has_durable {
+        .Some(d.sectors[sector].durable.clone())
+    } else {
+        .None
+    }
+}
+
+/// Simulates sudden power loss: drops unfsynced buffers (or materializes deterministic torn
+/// prefix writes when `torn_write_bps` fires) while preserving previously `fsync`ed sectors.
+pub fn SimDisk.crash(mut d: SimDisk, mut rng: Rng) {
+    d.stats.crashes += 1
+    for i in 0..d.sectors.len() {
+        if !d.sectors[i].has_pending {
+            continue
+        }
+        let pending_bytes: Vec<u8> = std.mem.take(mut d.sectors[i].pending)
+        d.sectors[i].has_pending = false
+
+        if !d.config.drop_unfsynced_on_crash {
+            d.sectors[i].has_durable = true
+            d.sectors[i].durable = pending_bytes
+            continue
+        }
+
+        if pending_bytes.len() >= 2 && rng.chance_bps(d.config.torn_write_bps) {
+            let prefix_len: u64 = 1 + rng.next_below(pending_bytes.len() - 1)
+            let torn: Vec<u8> = Vec.with_capacity(pending_bytes.len())
+            for b_idx in 0..pending_bytes.len() {
+                if b_idx < prefix_len {
+                    torn.push(pending_bytes[b_idx])
+                } else if d.sectors[i].has_durable && b_idx < d.sectors[i].durable.len() {
+                    torn.push(d.sectors[i].durable[b_idx])
+                } else {
+                    torn.push(0u8)
+                }
+            }
+            d.sectors[i].has_durable = true
+            d.sectors[i].durable = torn
+            d.stats.torn_writes += 1
+        } else {
+            d.stats.dropped_unfsynced += 1
+        }
+    }
+}
+
+/// Deterministically flips a specific bit `(byte_idx, bit)` in durable `sector`.
+pub fn SimDisk.inject_bitflip(mut d: SimDisk, sector: u64, byte_idx: u64, bit: u8) fails { Error } {
+    if sector >= d.config.max_sectors {
+        fail Error.InvalidSector
+    }
+    if bit >= 8 {
+        fail Error.InvalidBitIndex
+    }
+    if !d.sectors[sector].has_durable {
+        fail Error.SectorNotDurable
+    }
+    if byte_idx >= d.sectors[sector].durable.len() {
+        fail Error.InvalidByteOffset
+    }
+    d.sectors[sector].durable[byte_idx] = d.sectors[sector].durable[byte_idx] ^ (1u8 << bit)
+    d.stats.bitflips_injected += 1
+}

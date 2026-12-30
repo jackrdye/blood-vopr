@@ -1,0 +1,114 @@
+namespace blood_vopr
+
+priv fn splitmix64_step(mut state: u64) -> u64 {
+    state = state.wrapping_add(0x9E37_79B9_7F4A_7C15u64)
+    let z: u64 = state
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9u64)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EBu64)
+    z ^ (z >> 31)
+}
+
+priv fn rotl64(x: u64, k: u64) -> u64 {
+    (x << k) | (x >> (64 - k))
+}
+
+/// Deterministic Xoshiro256** PRNG seeded via SplitMix64 (`needs {}`, zero floats).
+///
+/// Supports explicit stream forking via `fork(label_hash)` so network, disk, clock,
+/// fault-injector, and workload streams never perturb each other.
+@derive(Copy, Eq, Show)
+pub struct Rng {
+    pub s0: u64
+    pub s1: u64
+    pub s2: u64
+    pub s3: u64
+}
+
+/// Seeds a new `Rng` from a single `u64` using four SplitMix64 expansion steps.
+pub fn Rng.new(seed: u64) -> Rng {
+    let sm: u64 = seed
+    let s0: u64 = splitmix64_step(mut sm)
+    let s1: u64 = splitmix64_step(mut sm)
+    let s2: u64 = splitmix64_step(mut sm)
+    let s3: u64 = splitmix64_step(mut sm)
+    Rng { s0, s1, s2, s3 }
+}
+
+/// Derives an independent deterministic child stream for `label_hash` without mutating `r`.
+pub fn Rng.fork(r: Rng, label_hash: u64) -> Rng {
+    let mixed: u64 = mix_trace_hash(r.s0 ^ r.s2, r.s1 ^ r.s3)
+    let child_seed: u64 = mix_trace_hash(mixed, label_hash)
+    Rng.new(child_seed)
+}
+
+/// Generates the next deterministic `u64` via Xoshiro256**.
+pub fn Rng.next_u64(mut r: Rng) -> u64 {
+    let result: u64 = rotl64(r.s1.wrapping_mul(5), 7).wrapping_mul(9)
+    let t: u64 = r.s1 << 17
+
+    r.s2 = r.s2 ^ r.s0
+    r.s3 = r.s3 ^ r.s1
+    r.s1 = r.s1 ^ r.s2
+    r.s0 = r.s0 ^ r.s3
+
+    r.s2 = r.s2 ^ t
+    r.s3 = rotl64(r.s3, 45)
+    result
+}
+
+/// Unbiased uniform integer in `[0, bound)` using rejection sampling (zero modulo bias).
+pub fn Rng.next_below(mut r: Rng, bound: u64) -> u64 {
+    if bound <= 1 {
+        return 0
+    }
+    let threshold: u64 = 0u64.wrapping_sub(bound) % bound
+    let sample: u64 = r.next_u64()
+    while sample < threshold {
+        sample = r.next_u64()
+    }
+    sample % bound
+}
+
+/// Unbiased uniform integer in `[lo, hi_excl)` using rejection sampling.
+pub fn Rng.next_range(mut r: Rng, lo: u64, hi_excl: u64) -> u64 fails { Error } {
+    if lo >= hi_excl {
+        fail Error.InvalidRange
+    }
+    lo + r.next_below(hi_excl - lo)
+}
+
+/// Returns `true` with exact probability `bps / 10_000` (`0` = never, `10_000` = always).
+pub fn Rng.chance_bps(mut r: Rng, bps: u32) -> bool {
+    if bps == 0 {
+        return false
+    }
+    if bps >= BPS_MAX {
+        return true
+    }
+    r.next_below(BPS_MAX.to_u64()) < bps.to_u64()
+}
+
+/// Unbiased random index in `0..len`, or `.None` when `len == 0`.
+pub fn Rng.pick_index(mut r: Rng, len: u64) -> Option<u64> {
+    if len == 0 {
+        return .None
+    }
+    .Some(r.next_below(len))
+}
+
+/// Unbiased in-place Fisher-Yates shuffle of `xs`.
+pub fn Rng.shuffle_u64(mut r: Rng, mut xs: Vec<u64>) {
+    let n: u64 = xs.len()
+    if n <= 1 {
+        return
+    }
+    for step in 0..(n - 1) {
+        let i: u64 = (n - 1) - step
+        let j: u64 = r.next_below(i + 1)
+        if i != j {
+            let saved: u64 = xs[i]
+            xs[i] = xs[j]
+            xs[j] = saved
+        }
+    }
+}

@@ -1,0 +1,76 @@
+namespace blood_vopr
+
+/// Benchmarks sending and deterministically delivering 1,000 packets through `SimNetwork`.
+pub fn bench_network_1000_packets(mut b: std.perf.Bencher) -> u64 {
+    let total_delivered: u64 = 0
+    while b.step() {
+        let cfg_res: Result<NetworkConfig, Error> = try NetworkConfig.new(
+            1_000_000,
+            5_000_000,
+            500,
+            500,
+            1_500,
+            2_048,
+        )
+        assert cfg_res is .Ok(_)
+        if cfg_res is .Ok(cfg) {
+            let net_res: Result<SimNetwork, Error> = try SimNetwork.new(5, cfg)
+            assert net_res is .Ok(_)
+            if net_res is .Ok(net) {
+                let rng: Rng = Rng.new(42)
+                let now_ns: u64 = 0
+                for i in 0..1_000 {
+                    let from: u64 = i % 5
+                    let to: u64 = (i + 1) % 5
+                    let payload: Vec<u8> = [(i & 0xFFu64).to_u8(), ((i >> 8) & 0xFFu64).to_u8()]
+                    let send_res: Result<SendOutcome, Error> = try net.send(from, to, move payload, now_ns, mut rng)
+                    assert send_res is .Ok(_)
+                    now_ns += 500_000
+                    if (i % 10) == 9 {
+                        let due: Vec<Packet> = net.deliver_due(now_ns)
+                        total_delivered += due.len()
+                    }
+                }
+                let final_due: Vec<Packet> = net.deliver_due(now_ns + 50_000_000)
+                total_delivered += final_due.len()
+            }
+        }
+    }
+    total_delivered.black_box()
+}
+
+/// Benchmarks a 500-tick 3-node `SwarmContext` simulation with chaos + heal fault injection.
+pub fn bench_swarm_500_ticks(mut b: std.perf.Bencher) -> u64 {
+    let total_ticks: u64 = 0
+    while b.step() {
+        let profile: FaultProfile = FaultProfile.chaotic()
+        profile.chaos_ticks = 400
+        profile.heal_ticks = 100
+        let swarm_res: Result<SwarmContext, Error> = try SwarmContext.new(42, 3, profile)
+        assert swarm_res is .Ok(_)
+        if swarm_res is .Ok(swarm) {
+            let payload_sample: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+            let framed_sample: Vec<u8> = frame_with_checksum(payload_sample)
+            while !swarm.is_done() {
+                let ev_res: Result<TickEvents, Error> = try swarm.step_tick()
+                assert ev_res is .Ok(_)
+                if ev_res is .Ok(ev) {
+                    let s_res: Result<SendOutcome, Error> = try swarm.send(0, (ev.tick % 2) + 1, payload_sample.clone())
+                    assert s_res is .Ok(_)
+                    if (ev.tick % 10) == 0 {
+                        let w_res: Result<(), Error> = try swarm.write_sector(0, ev.tick % 16, framed_sample)
+                        assert w_res is .Ok(_)
+                        let f_res: Result<u64, Error> = try swarm.fsync_node(0)
+                        assert f_res is .Ok(_)
+                    }
+                    let ok_clk: bool = swarm.check_invariant(ev.now_ns > 0, "monotonic_clock", "clock must advance")
+                    assert ok_clk
+                }
+            }
+            let rep: SimReport = swarm.report()
+            assert rep.ticks_executed == 500
+            total_ticks += rep.ticks_executed
+        }
+    }
+    total_ticks.black_box()
+}

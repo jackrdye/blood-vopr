@@ -1,0 +1,103 @@
+# `blood-vopr`
+
+> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for production workloads yet.
+
+**`blood-vopr`** is a pure, deterministic, zero-capability (`caps: []`), zero-float **Deterministic Simulation Testing (DST) & Fault-Injection Framework** written in [Blood](https://github.com/anomalyco/blood) (inspired by TigerBeetle's VOPR and FoundationDB simulation — unaffiliated).
+
+It lets any Blood distributed system, consensus engine, storage engine, or network protocol be verified deterministically from a single `u64` seed with **zero `.Net`, `.Fs`, `.Clock`, `.Env`, or `.Process` host capabilities** — turning fault-injected simulation reproducibility into a compile-time property of the package manifest.
+
+## Verification & Performance Scorecard
+
+| Axis | Verified Status (`Blood 0.0.26 #26b18274`, Apple Silicon `macos-arm64`) |
+| :--- | :--- |
+| **Capability Isolation** | `caps: []` · zero production `needs {}` host services · zero floats (`f32`/`f64`) |
+| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint (`{"lexicon": true}`) · 13/13 VM & `-O3` · `--guard=underflow` · `--asan` |
+| **Seeded DST Sweeps** | `blood test --seeds 0:100 --release --engine native` — **100/100** 3-node WAL DST runs across `chaotic`, `partition_storm`, and `disk_gremlins` profiles (plus deterministic bug-catching replay tests) |
+| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (**14,101 cases**, 86 corpus, 587 edges observed) |
+| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **95.90%** (187/195 killed, **0 unviable**, 0 timeouts) |
+| **Native `-O3` Speed** | `bench_network_1000_packets`: **53.1 µs** (~53 ns/packet, ~18.8M pkts/s) · `bench_swarm_500_ticks`: **42.1 µs** (~84 ns/tick, 1.8 MiB RSS) |
+
+## Why Blood `caps: []` for Deterministic Simulation?
+
+In most languages, *"this simulator never touches wall-clock time, OS entropy, sockets, or disk"* is a convention enforced only by code review. In Blood, ambient host capabilities are declared in `package.blood`:
+
+```blood
+Package {
+    name: "blood_vopr"
+    version: "0.1.0"
+    caps: []
+}
+```
+
+With `caps: []` and zero `needs { ... }` clauses across all production modules, `blood check` rejects accidental host I/O or capability-bearing dependencies at compile time. Given the same `u64` seed, two runs of `SwarmContext` produce **100% bit-for-bit identical** packet orders, timer firings, disk crash states, `SimReport` summaries, and `trace_hash` digests.
+
+## Architecture & Modules (`v0.1.0`)
+
+- **Deterministic PRNG (`rng.blood`):** `Rng` (SplitMix64 seeding + Xoshiro256** generator) with explicit non-mutating stream forking (`fork(label_hash: u64)`) so network, disk, clock, fault-injector, and workload streams never perturb each other; unbiased rejection sampling (`next_below`, `next_range`), exact basis-point probability (`chance_bps(bps: u32)` over `0..=10_000`), `pick_index`, and Fisher-Yates `shuffle_u64`.
+- **Simulated Clock & Timers (`clock.blood`):** `SimClock` managing monotonic global nanoseconds (`now_ns`), bounded per-node signed clock skew/drift (`[-max_skew_ns, +max_skew_ns]`), saturating `node_time_ns`, and `TimerQueue` (`schedule_at`, `schedule_after`, `cancel`, `cancel_node`, `poll_due`) with deterministic `(fire_at_ns, id)` ordering.
+- **Fault-Injecting Simulated Network (`network.blood`):** `NetworkConfig` (`min_latency_ns`, `max_latency_ns`, `drop_bps`, `dup_bps`, `reorder_bps`, `max_in_flight` backpressure cap), `SimNetwork` with asymmetric/symmetric partition controls (`partition_link`, `partition_pair`, `heal_link`, `heal_pair`, `isolate_node`, `heal_node`, `heal_all`, `is_partitioned`), `deliver_due(now_ns)` sorted strictly by `(deliver_at_ns, id)`, and `NetworkStats` counters.
+- **Fault-Injecting Simulated Disk (`disk.blood`):** `DiskConfig` (`bitflip_bps`, `torn_write_bps`, `drop_unfsynced_on_crash`, `max_sectors`), `SimDisk` separating buffered writes from `fsync`ed durability, power-loss `crash(mut rng)` modeling unfsynced drops and deterministic torn prefix writes, `inject_bitflip(sector, byte_idx, bit)`, and 64-bit FNV-1a checksum framing (`checksum_fnv1a`, `verify_checksum`, `frame_with_checksum`, `verify_framed`).
+- **Node Lifecycle, Fault Profiles & Swarm Harness (`swarm.blood`, `types.blood`):** `NodeStatus` (`Running`, `Crashed`, `Recovering`), `FaultPhase` (`Chaos`, `Heal`), preset `FaultProfile` schedules (`calm`, `chaotic`, `partition_storm`, `disk_gremlins`), `SwarmContext` uniting forked streams + automatic chaos-to-heal phase transitions + `check_invariant`/`assert_invariant` with exact `InvariantViolation { seed, tick, name, detail }` diagnostics, `SimReport`, and generic typed `Envelope<M>`.
+
+## Install
+
+```sh
+blood pkg add github:jackrdye/blood-vopr@v0.1.0 --name blood_vopr
+```
+
+## Quick Example
+
+```blood
+namespace demo
+
+pub fn run_simulated_check(seed: u64) -> blood_vopr.SimReport fails { blood_vopr.Error } {
+    let profile: blood_vopr.FaultProfile = blood_vopr.FaultProfile.chaotic()
+    profile.chaos_ticks = 40
+    profile.heal_ticks = 15
+
+    let swarm: blood_vopr.SwarmContext = blood_vopr.SwarmContext.new(seed, 3, profile)?
+    let _ = swarm.schedule_timer(0, profile.tick_ns * 5, 1)?
+
+    while !swarm.is_done() {
+        let ev: blood_vopr.TickEvents = swarm.step_tick()?
+        if swarm.is_node_running(0)? {
+            let framed: Vec<u8> = blood_vopr.frame_with_checksum([1u8, 2u8, 3u8, 4u8])
+            swarm.write_sector(0, ev.tick % 8, framed)?
+            let _ = swarm.fsync_node(0)?
+            let _ = swarm.send(0, 1, [ev.tick.to_u8()])?
+        }
+        swarm.assert_invariant(ev.now_ns > 0, "monotonic_clock", "simulated clock must advance")?
+    }
+
+    swarm.report()
+}
+```
+
+## Verification & Benchmarks
+
+Verified on Apple Silicon (`macos-arm64`, Blood `0.0.26` `#26b18274`; pure in-memory simulation — timings vary with CPU model and machine load):
+
+```sh
+blood check --all-errors
+blood lint
+blood test
+blood test --release --engine native
+blood test --seeds 0:100 --release --engine native
+blood test --release --guard=underflow
+blood test --release --asan
+blood test --fuzz 5s
+blood bench --samples 10 --min-ms 150
+```
+
+| Benchmark | Sampled Median (`-O3`, 10 samples) | p95 | Peak RSS | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| `blood_vopr.bench_network_1000_packets` | **53,138 ns/iter** | 53,758 ns/iter | 1.8 MiB | 1,000 packets through 5-node `SimNetwork` with latency, drops, dups, reordering & sorted delivery (~53 ns/pkt) |
+| `blood_vopr.bench_swarm_500_ticks` | **42,089 ns/iter** | 42,889 ns/iter | 1.8 MiB | 400 chaos ticks + 100 heal ticks across 3 nodes with partitions, crashes, disk fsyncs & invariant checks (~84 ns/tick) |
+
+## Contributing & Security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+
+## License
+
+Dual-licensed under **`MIT OR Apache-2.0`** ([LICENSE-MIT](LICENSE-MIT) / [LICENSE-APACHE](LICENSE-APACHE)).

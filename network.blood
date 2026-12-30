@@ -1,0 +1,327 @@
+namespace blood_vopr
+
+/// Fault-injection parameters for `SimNetwork` (exact integer latencies and basis points).
+@derive(Copy, Eq, Show)
+pub struct NetworkConfig {
+    pub min_latency_ns: u64
+    pub max_latency_ns: u64
+    pub drop_bps: u32
+    pub dup_bps: u32
+    pub reorder_bps: u32
+    pub max_in_flight: u64
+}
+
+/// Validates and constructs a `NetworkConfig`.
+pub fn NetworkConfig.new(
+    min_latency_ns: u64,
+    max_latency_ns: u64,
+    drop_bps: u32,
+    dup_bps: u32,
+    reorder_bps: u32,
+    max_in_flight: u64,
+) -> NetworkConfig fails { Error } {
+    if min_latency_ns > max_latency_ns {
+        fail Error.InvalidLatencyRange
+    }
+    if drop_bps > BPS_MAX || dup_bps > BPS_MAX || reorder_bps > BPS_MAX {
+        fail Error.InvalidBps
+    }
+    if max_in_flight == 0 {
+        fail Error.InvalidCapacity
+    }
+    NetworkConfig {
+        min_latency_ns,
+        max_latency_ns,
+        drop_bps,
+        dup_bps,
+        reorder_bps,
+        max_in_flight,
+    }
+}
+
+/// Reliable low-latency network preset (zero drops, duplicates, or reordering).
+pub fn NetworkConfig.reliable() -> NetworkConfig {
+    NetworkConfig {
+        min_latency_ns: 1_000_000,
+        max_latency_ns: 1_000_000,
+        drop_bps: 0,
+        dup_bps: 0,
+        reorder_bps: 0,
+        max_in_flight: 4_096,
+    }
+}
+
+/// Chaotic fault-injection network preset (drops, duplicates, and variable reordering).
+pub fn NetworkConfig.chaotic() -> NetworkConfig {
+    NetworkConfig {
+        min_latency_ns: 1_000_000,
+        max_latency_ns: 6_000_000,
+        drop_bps: 1_000,
+        dup_bps: 800,
+        reorder_bps: 2_000,
+        max_in_flight: 4_096,
+    }
+}
+
+/// Outcome of submitting a packet to `SimNetwork.send`.
+@derive(Copy, Eq, Show)
+pub enum SendOutcome {
+    Queued
+    QueuedWithDuplicate
+    DroppedPartition
+    DroppedFault
+    DroppedBackpressure
+}
+
+/// Cumulative counters tracked by `SimNetwork`.
+@derive(Copy, Eq, Show)
+pub struct NetworkStats {
+    pub sent: u64
+    pub delivered: u64
+    pub dropped_fault: u64
+    pub dropped_partition: u64
+    pub dropped_backpressure: u64
+    pub duplicated: u64
+    pub reordered: u64
+}
+
+priv fn empty_network_stats() -> NetworkStats {
+    NetworkStats {
+        sent: 0,
+        delivered: 0,
+        dropped_fault: 0,
+        dropped_partition: 0,
+        dropped_backpressure: 0,
+        duplicated: 0,
+        reordered: 0,
+    }
+}
+
+/// Deterministic fault-injecting simulated network with asymmetric/symmetric partition controls.
+@derive(Eq, Show)
+pub struct SimNetwork {
+    node_count: u64
+    config: NetworkConfig
+    partitioned: Vec<bool>
+    in_flight: Vec<Packet>
+    next_seq_id: u64
+    stats: NetworkStats
+}
+
+/// Creates a new `SimNetwork` for `node_count` nodes with validated `config`.
+pub fn SimNetwork.new(node_count: u64, config: NetworkConfig) -> SimNetwork fails { Error } {
+    if node_count == 0 {
+        fail Error.InvalidNodeCount
+    }
+    let validated: NetworkConfig = NetworkConfig.new(
+        config.min_latency_ns,
+        config.max_latency_ns,
+        config.drop_bps,
+        config.dup_bps,
+        config.reorder_bps,
+        config.max_in_flight,
+    )?
+    SimNetwork {
+        node_count,
+        config: validated,
+        partitioned: Vec.filled(node_count * node_count, false),
+        in_flight: [],
+        next_seq_id: 1,
+        stats: empty_network_stats(),
+    }
+}
+
+pub fn SimNetwork.node_count(net: SimNetwork) -> u64 {
+    net.node_count
+}
+
+pub fn SimNetwork.config(net: SimNetwork) -> NetworkConfig {
+    net.config
+}
+
+pub fn SimNetwork.stats(net: SimNetwork) -> NetworkStats {
+    net.stats
+}
+
+pub fn SimNetwork.in_flight_len(net: SimNetwork) -> u64 {
+    net.in_flight.len()
+}
+
+/// Replaces the active `NetworkConfig` after validation (e.g., when transitioning to Heal phase).
+pub fn SimNetwork.set_config(mut net: SimNetwork, config: NetworkConfig) fails { Error } {
+    net.config = NetworkConfig.new(
+        config.min_latency_ns,
+        config.max_latency_ns,
+        config.drop_bps,
+        config.dup_bps,
+        config.reorder_bps,
+        config.max_in_flight,
+    )?
+}
+
+/// Blocks directed traffic from `from` to `to` (asymmetric partition).
+pub fn SimNetwork.partition_link(mut net: SimNetwork, from: u64, to: u64) fails { Error } {
+    if from >= net.node_count || to >= net.node_count {
+        fail Error.InvalidNodeId
+    }
+    net.partitioned[from * net.node_count + to] = true
+}
+
+/// Blocks traffic in both directions between `a` and `b` (symmetric partition).
+pub fn SimNetwork.partition_pair(mut net: SimNetwork, a: u64, b: u64) fails { Error } {
+    net.partition_link(a, b)?
+    net.partition_link(b, a)?
+}
+
+/// Restores directed traffic from `from` to `to`.
+pub fn SimNetwork.heal_link(mut net: SimNetwork, from: u64, to: u64) fails { Error } {
+    if from >= net.node_count || to >= net.node_count {
+        fail Error.InvalidNodeId
+    }
+    net.partitioned[from * net.node_count + to] = false
+}
+
+/// Restores traffic in both directions between `a` and `b`.
+pub fn SimNetwork.heal_pair(mut net: SimNetwork, a: u64, b: u64) fails { Error } {
+    net.heal_link(a, b)?
+    net.heal_link(b, a)?
+}
+
+/// Isolates `node` symmetrically from all peers (`peer != node`).
+pub fn SimNetwork.isolate_node(mut net: SimNetwork, node: u64) fails { Error } {
+    if node >= net.node_count {
+        fail Error.InvalidNodeId
+    }
+    for peer in 0..net.node_count {
+        if peer != node {
+            net.partitioned[node * net.node_count + peer] = true
+            net.partitioned[peer * net.node_count + node] = true
+        }
+    }
+}
+
+/// Restores all links to and from `node`.
+pub fn SimNetwork.heal_node(mut net: SimNetwork, node: u64) fails { Error } {
+    if node >= net.node_count {
+        fail Error.InvalidNodeId
+    }
+    for peer in 0..net.node_count {
+        net.partitioned[node * net.node_count + peer] = false
+        net.partitioned[peer * net.node_count + node] = false
+    }
+}
+
+/// Clears every active partition across the network.
+pub fn SimNetwork.heal_all(mut net: SimNetwork) {
+    for i in 0..net.partitioned.len() {
+        net.partitioned[i] = false
+    }
+}
+
+/// Returns `true` if directed traffic `from -> to` is currently partitioned.
+pub fn SimNetwork.is_partitioned(net: SimNetwork, from: u64, to: u64) -> bool fails { Error } {
+    if from >= net.node_count || to >= net.node_count {
+        fail Error.InvalidNodeId
+    }
+    net.partitioned[from * net.node_count + to]
+}
+
+priv fn sample_latency_ns(cfg: NetworkConfig, mut rng: Rng) -> u64 {
+    let span: u64 = cfg.max_latency_ns - cfg.min_latency_ns
+    cfg.min_latency_ns + rng.next_below(span + 1)
+}
+
+/// Enqueues `payload` from `from` to `to` at `now_ns`, applying partition checks,
+/// fault drops, backpressure caps, reordering jitter, and deterministic duplication.
+pub fn SimNetwork.send(
+    mut net: SimNetwork,
+    from: u64,
+    to: u64,
+    move payload: Vec<u8>,
+    now_ns: u64,
+    mut rng: Rng,
+) -> SendOutcome fails { Error } {
+    if from >= net.node_count || to >= net.node_count {
+        fail Error.InvalidNodeId
+    }
+    net.stats.sent += 1
+
+    if net.partitioned[from * net.node_count + to] {
+        net.stats.dropped_partition += 1
+        return SendOutcome.DroppedPartition
+    }
+    if rng.chance_bps(net.config.drop_bps) {
+        net.stats.dropped_fault += 1
+        return SendOutcome.DroppedFault
+    }
+    if net.in_flight.len() >= net.config.max_in_flight {
+        net.stats.dropped_backpressure += 1
+        return SendOutcome.DroppedBackpressure
+    }
+
+    let lat_ns: u64 = sample_latency_ns(net.config, mut rng)
+    if rng.chance_bps(net.config.reorder_bps) {
+        let extra_bound: u64 = std.num.max(net.config.max_latency_ns, 1)
+        let extra_ns: u64 = 1 + rng.next_below(extra_bound)
+        lat_ns = sat_add_u64(lat_ns, extra_ns)
+        net.stats.reordered += 1
+    }
+
+    let deliver_at_ns: u64 = sat_add_u64(now_ns, lat_ns)
+    let id: u64 = net.next_seq_id
+    net.next_seq_id += 1
+
+    let will_dup: bool = rng.chance_bps(net.config.dup_bps)
+        && (net.in_flight.len() + 1) < net.config.max_in_flight
+
+    if will_dup {
+        let dup_payload: Vec<u8> = payload.clone()
+        let dup_lat: u64 = sample_latency_ns(net.config, mut rng)
+        let dup_id: u64 = net.next_seq_id
+        net.next_seq_id += 1
+        net.in_flight.push(Packet { id, from, to, deliver_at_ns, payload })
+        net.in_flight.push(Packet {
+            id: dup_id,
+            from,
+            to,
+            deliver_at_ns: sat_add_u64(now_ns, dup_lat),
+            payload: dup_payload,
+        })
+        net.stats.duplicated += 1
+        SendOutcome.QueuedWithDuplicate
+    } else {
+        net.in_flight.push(Packet { id, from, to, deliver_at_ns, payload })
+        SendOutcome.Queued
+    }
+}
+
+priv fn sort_packets(mut items: Vec<Packet>) {
+    let n: u64 = items.len()
+    for i in 1..n {
+        let key: Packet = items[i].clone()
+        let pos: u64 = i
+        while pos > 0 && key.deliver_at_ns < items[pos - 1].deliver_at_ns {
+            items[pos] = items[pos - 1].clone()
+            pos -= 1
+        }
+        items[pos] = key
+    }
+}
+
+/// Drains all in-flight packets due by `now_ns`, sorted deterministically by `(deliver_at_ns, id)`.
+pub fn SimNetwork.deliver_due(mut net: SimNetwork, now_ns: u64) -> Vec<Packet> {
+    let due: Vec<Packet> = []
+    let kept: Vec<Packet> = []
+    let existing: Vec<Packet> = std.mem.take(mut net.in_flight)
+    for pkt in move existing {
+        if pkt.deliver_at_ns <= now_ns {
+            due.push(move pkt)
+        } else {
+            kept.push(move pkt)
+        }
+    }
+    net.in_flight = kept
+    sort_packets(mut due)
+    net.stats.delivered += due.len()
+    due
+}
