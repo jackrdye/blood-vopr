@@ -1,10 +1,48 @@
 # `blood-vopr`
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for production workloads yet.
+**A pure, deterministic, zero-capability (`caps: []`), zero-float Deterministic Simulation Testing (DST) & fault-injection framework written in [Blood](https://github.com/anomalyco/blood).**
 
-**`blood-vopr`** is a pure, deterministic, zero-capability (`caps: []`), zero-float **Deterministic Simulation Testing (DST) & Fault-Injection Framework** written in [Blood](https://github.com/anomalyco/blood) (inspired by TigerBeetle's VOPR and FoundationDB simulation — unaffiliated).
+> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Inspired by TigerBeetle's VOPR and FoundationDB simulation (unaffiliated). Not audited and not intended for production workloads yet.
 
-It lets any Blood distributed system, consensus engine, storage engine, or network protocol be verified deterministically from a single `u64` seed with **zero `.Net`, `.Fs`, `.Clock`, `.Env`, or `.Process` host capabilities** — turning fault-injected simulation reproducibility into a compile-time property of the package manifest.
+Verify distributed systems, consensus engines, storage layers, or network protocols from a single `u64` seed with **zero `.Net`, `.Fs`, `.Clock`, `.Env`, or `.Process` host capabilities** — making deterministic replay a compile-time property of `package.blood`.
+
+## Worked Demo: Single-Seed Chaos-to-Heal Simulation with Disk Fsync & Invariants
+
+Drive a 3-node cluster through 40 chaotic ticks (drops, duplicates, partitions, crashes, disk gremlins) and 15 heal ticks from one `seed: u64`; any invariant break fails with `InvariantViolation { seed, tick, name, detail }` and replays bit-for-bit identically:
+
+```blood
+namespace demo
+
+pub fn run_simulated_check(seed: u64) -> blood_vopr.SimReport fails { blood_vopr.Error } {
+    let profile: blood_vopr.FaultProfile = blood_vopr.FaultProfile.chaotic()
+    profile.chaos_ticks = 40
+    profile.heal_ticks = 15
+
+    let swarm: blood_vopr.SwarmContext = blood_vopr.SwarmContext.new(seed, 3, profile)?
+    let _ = swarm.schedule_timer(0, profile.tick_ns * 5, 1)?
+
+    while !swarm.is_done() {
+        let ev: blood_vopr.TickEvents = swarm.step_tick()?
+        if swarm.is_node_running(0)? {
+            let framed: Vec<u8> = blood_vopr.frame_with_checksum([1u8, 2u8, 3u8, 4u8])
+            swarm.write_sector(0, ev.tick % 8, framed)?
+            let _ = swarm.fsync_node(0)?
+            let _ = swarm.send(0, 1, [ev.tick.to_u8()])?
+        }
+        swarm.assert_invariant(ev.now_ns > 0, "monotonic_clock", "simulated clock must advance")?
+    }
+
+    swarm.report()
+}
+```
+
+## Install
+
+```sh
+blood pkg add github:jackrdye/blood-vopr@v0.1.0 --name blood_vopr
+```
+
+> Star `blood-vopr` if you build deterministic simulation tests for consensus, storage, or distributed state machines in Blood.
 
 ## Verification & Performance Scorecard
 
@@ -38,40 +76,6 @@ With `caps: []` and zero `needs { ... }` clauses across all production modules, 
 - **Fault-Injecting Simulated Network (`network.blood`):** `NetworkConfig` (`min_latency_ns`, `max_latency_ns`, `drop_bps`, `dup_bps`, `reorder_bps`, `max_in_flight` backpressure cap), `SimNetwork` with asymmetric/symmetric partition controls (`partition_link`, `partition_pair`, `heal_link`, `heal_pair`, `isolate_node`, `heal_node`, `heal_all`, `is_partitioned`), `deliver_due(now_ns)` sorted strictly by `(deliver_at_ns, id)`, and `NetworkStats` counters.
 - **Fault-Injecting Simulated Disk (`disk.blood`):** `DiskConfig` (`bitflip_bps`, `torn_write_bps`, `drop_unfsynced_on_crash`, `max_sectors`), `SimDisk` separating buffered writes from `fsync`ed durability, power-loss `crash(mut rng)` modeling unfsynced drops and deterministic torn prefix writes, `inject_bitflip(sector, byte_idx, bit)`, and 64-bit FNV-1a checksum framing (`checksum_fnv1a`, `verify_checksum`, `frame_with_checksum`, `verify_framed`).
 - **Node Lifecycle, Fault Profiles & Swarm Harness (`swarm.blood`, `types.blood`):** `NodeStatus` (`Running`, `Crashed`, `Recovering`), `FaultPhase` (`Chaos`, `Heal`), preset `FaultProfile` schedules (`calm`, `chaotic`, `partition_storm`, `disk_gremlins`), `SwarmContext` uniting forked streams + automatic chaos-to-heal phase transitions + `check_invariant`/`assert_invariant` with exact `InvariantViolation { seed, tick, name, detail }` diagnostics, `SimReport`, and generic typed `Envelope<M>`.
-
-## Install
-
-```sh
-blood pkg add github:jackrdye/blood-vopr@v0.1.0 --name blood_vopr
-```
-
-## Quick Example
-
-```blood
-namespace demo
-
-pub fn run_simulated_check(seed: u64) -> blood_vopr.SimReport fails { blood_vopr.Error } {
-    let profile: blood_vopr.FaultProfile = blood_vopr.FaultProfile.chaotic()
-    profile.chaos_ticks = 40
-    profile.heal_ticks = 15
-
-    let swarm: blood_vopr.SwarmContext = blood_vopr.SwarmContext.new(seed, 3, profile)?
-    let _ = swarm.schedule_timer(0, profile.tick_ns * 5, 1)?
-
-    while !swarm.is_done() {
-        let ev: blood_vopr.TickEvents = swarm.step_tick()?
-        if swarm.is_node_running(0)? {
-            let framed: Vec<u8> = blood_vopr.frame_with_checksum([1u8, 2u8, 3u8, 4u8])
-            swarm.write_sector(0, ev.tick % 8, framed)?
-            let _ = swarm.fsync_node(0)?
-            let _ = swarm.send(0, 1, [ev.tick.to_u8()])?
-        }
-        swarm.assert_invariant(ev.now_ns > 0, "monotonic_clock", "simulated clock must advance")?
-    }
-
-    swarm.report()
-}
-```
 
 ## Verification & Benchmarks
 
