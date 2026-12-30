@@ -2,7 +2,7 @@
 
 **A pure, deterministic, zero-capability (`caps: []`), zero-float Deterministic Simulation Testing (DST) & fault-injection framework written in [Blood](https://github.com/anomalyco/blood).**
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Inspired by TigerBeetle's VOPR and FoundationDB simulation (unaffiliated). Not audited and not intended for production workloads yet.
+> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.28`). Inspired by TigerBeetle's VOPR and FoundationDB simulation (unaffiliated). Not audited and not intended for production workloads yet.
 
 Verify distributed systems, consensus engines, storage layers, or network protocols from a single `u64` seed with **zero `.Net`, `.Fs`, `.Clock`, `.Env`, or `.Process` host capabilities** — making deterministic replay a compile-time property of `package.blood`.
 
@@ -46,7 +46,7 @@ blood pkg add github:jackrdye/blood-vopr@v0.1.0 --name blood_vopr
 
 ## Verification & Performance Scorecard
 
-| Axis | Verified Status (`Blood 0.0.26 #26b18274`, Apple Silicon `macos-arm64`) |
+| Axis | Verified Status (`Blood 0.0.28 #43475fb3` check/lint/test; fuzz/mutants/benches `0.0.26`, Apple Silicon `macos-arm64`) |
 | :--- | :--- |
 | **Capability Isolation** | `caps: []` · zero production `needs {}` host services · zero floats (`f32`/`f64`) |
 | **Checks & Sanitizers** | `blood check --all-errors` · `0` lint (`{"lexicon": true}`) · 17/17 VM & `-O3` · `--guard=underflow` · `--asan` |
