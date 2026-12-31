@@ -64,6 +64,25 @@ pub fn run_simulated_check(seed: u64) -> blood_vopr.SimReport fails { blood_vopr
 blood pkg add github:jackrdye/blood-vopr@v0.1.0 --name blood_vopr
 ```
 
+Or pin directly in `package.blood` with zero ambient capabilities:
+
+```blood
+deps: [
+    Dep {
+        name: "blood_vopr"
+        source: .Git {
+            url: "https://github.com/jackrdye/blood-vopr"
+            tag: "v0.1.0"
+        }
+        caps: []
+    }
+]
+```
+
+```sh
+blood pkg lock && blood map blood_vopr
+```
+
 > Star `blood-vopr` if you build deterministic simulation tests for consensus, storage, or distributed state machines in Blood.
 
 ## Verification & Performance Scorecard
@@ -122,7 +141,7 @@ blood bench --samples 10 --min-ms 150
 
 ## Contributing & Security
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+See [AGENTS.md](AGENTS.md) (for coding agents & fast repo orientation), [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md).
 
 ## License
 
